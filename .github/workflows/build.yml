@@ -21,8 +21,9 @@ jobs:
 
       - name: Setup Build Environment and Merge Drives
         run: |
+          GH="https://github.com"
           sudo apt-get update && sudo apt-get install -y --no-install-recommends mergerfs bc bison build-essential curl flex g++-multilib gcc-multilib git git-lfs gnupg gperf imagemagick lib32ncurses5-dev lib32readline-dev lib32z1-dev libelf-dev liblz4-tool libncurses6 libncurses-dev libsdl1.2-dev libssl-dev libxml2 libxml2-utils lzop pngcrush rsync schedtool squashfs-tools xsltproc zip zlib1g-dev python3 python-is-python3 xz-utils ca-certificates
-          git clone https://github.com /tmp/git-repo
+          git clone "$GH/GerritCodeReview/git-repo.git" /tmp/git-repo
           sudo cp /tmp/git-repo/repo /usr/local/bin/repo
           sudo chmod a+x /usr/local/bin/repo
           rm -rf /tmp/git-repo
@@ -41,19 +42,21 @@ jobs:
 
       - name: Sync Slim LineageOS 23.2 Source
         run: |
+          GH="https://github.com"
           mkdir -p /android/src && cd /android/src
           git config --global user.name "Builder"
           git config --global user.email "builder@github.com"
-          repo init -u https://github.com -b lineage-23.2 --git-lfs --depth=1
-          git clone https://github.com -b lineage-23.2 .repo/local_manifests
+          repo init -u "$GH/LineageOS/android.git" -b lineage-23.2 --git-lfs --depth=1
+          git clone "$GH/MisterZtr/treble_manifest.git" -b lineage-23.2 .repo/local_manifests
           python3 -c 'import xml.etree.ElementTree as ET; t=ET.parse(".repo/manifests/default.xml"); rm=[p.get("name") for p in t.findall(".//project") if any(k in (p.get("name") or "") for k in ["darwin","windows","emulator","prebuilts/gcc/linux-x86/x86","prebuilts/gcc/linux-x86/mips","prebuilts/clang/host/linux-x86/clang-r4","prebuilts/clang/host/linux-x86/clang-r3"])]; open(".repo/local_manifests/slim.xml","w").write("<manifest>\n"+"\n".join(f"  <remove-project name=\"{n}\"/>" for n in rm)+"\n</manifest>\n")'
           repo sync -c --force-sync --optimized-fetch --no-tags --no-clone-bundle --prune -j2
 
       - name: Apply Patches and Configure Swap
         run: |
+          GH="https://github.com"
           cd /android/src
           rm -rf LineageOS_gsi
-          git clone https://github.com -b lineage-23.2 LineageOS_gsi
+          git clone "$GH/MisterZtr/LineageOS_gsi.git" -b lineage-23.2 LineageOS_gsi
           bash LineageOS_gsi/patches/apply-patches.sh .
           rm -rf .repo LineageOS_gsi
           printf '\nfilegroup {\n    name: "trusty_qemu_shared_files",\n    srcs: [],\n}\n' >> device/generic/trusty/Android.bp
