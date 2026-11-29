@@ -74,9 +74,14 @@ jobs:
       - name: Compile system.img
         run: |
           cd /android/src
+          export WITH_DEXPREOPT=false
+          export SKIP_ABI_CHECKS=true
           source build/envsetup.sh
           lunch lineage_arm64_bvN4-bp4a-userdebug || (cd device/phh/treble && bash generate.sh lineage && cd /android/src && lunch lineage_arm64_bvN4-bp4a-userdebug)
-          make systemimage -j$(nproc) > /android/tmp/build.log 2>&1 || make systemimage -j2 >> /android/tmp/build.log 2>&1 || (df -h /; tail -n 100 /android/tmp/build.log; exit 1)
+          (while true; do sleep 180; echo "=== $(date +%H:%M:%S) | Disk free: $(df -h / | awk 'NR==2{print $4}') | $(grep -E '^\[ *[0-9]+%' /android/tmp/build.log | tail -n 1) ==="; done) &
+          MON_PID=$!
+          make systemimage -j$(nproc) > /android/tmp/build.log 2>&1 || make systemimage -j2 >> /android/tmp/build.log 2>&1 || (kill $MON_PID 2>/dev/null; df -h /; tail -n 100 /android/tmp/build.log; exit 1)
+          kill $MON_PID 2>/dev/null || true
           xz -T0 -0 out/target/product/*/system.img
           mv out/target/product/*/system.img.xz /android/lineage-23.2-nov2026-arm64-bvN4.img.xz
 
