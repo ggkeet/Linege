@@ -23,9 +23,9 @@ jobs:
         run: |
           GH="https://github.com"
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/share/swift /usr/local/.ghcup /usr/local/share/powershell /usr/local/share/chromium /usr/local/share/boost /usr/local/lib/node_modules /usr/local/julia* /usr/share/az* /usr/local/aws* /usr/local/google-cloud-sdk /var/lib/docker/* /var/lib/snapd/* /usr/share/doc /usr/share/man /usr/share/icons /var/log/*.gz /var/log/journal/*
-          sudo apt-get update && sudo apt-get install -y --no-install-recommends bc bison build-essential curl flex g++-multilib gcc-multilib git git-lfs gnupg gperf imagemagick lib32ncurses5-dev lib32readline-dev lib32z1-dev libelf-dev liblz4-tool libncurses6 libncurses-dev libsdl1.2-dev libssl-dev libxml2 libxml2-utils lzop pngcrush rsync schedtool squashfs-tools xsltproc zip zlib1g-dev python3 python-is-python3 xz-utils ca-certificates
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends bc bison build-essential curl flex g++-multilib gcc-multilib git git-lfs gnupg gperf imagemagick lib32ncurses5-dev lib32readline-dev lib32z1-dev libelf-dev liblz4-tool libncurses6 libncurses-dev libsdl1.2-dev libssl-dev libxml2 libxml2-utils lzop pngcrush rsync schedtool squashfs-tools xsltproc zip zlib1g-dev python3 python-is-python3 xz-utils ca-certificates zram-config
           sudo apt-get clean && sudo rm -rf /var/lib/apt/lists/*
-          git clone "$GH/GerritCodeReview/git-repo.git" /tmp/git-repo
+          git clone --depth=1 "$GH/GerritCodeReview/git-repo.git" /tmp/git-repo
           sudo cp /tmp/git-repo/repo /usr/local/bin/repo
           sudo chmod a+x /usr/local/bin/repo
           rm -rf /tmp/git-repo
@@ -48,35 +48,36 @@ jobs:
           git config --global user.name "Builder"
           git config --global user.email "builder@github.com"
           repo init -u "$GH/LineageOS/android.git" -b lineage-23.2 --git-lfs --depth=1
-          git clone "$GH/MisterZtr/treble_manifest.git" -b lineage-23.2 .repo/local_manifests
+          git clone --depth=1 "$GH/MisterZtr/treble_manifest.git" -b lineage-23.2 .repo/local_manifests
           python3 -c 'import xml.etree.ElementTree as ET; t=ET.parse(".repo/manifests/default.xml"); rm=[p.get("name") for p in t.findall(".//project") if any(k in (p.get("name") or "") for k in ["darwin","windows","emulator","chromium-webview/prebuilt/arm","chromium-webview/prebuilt/x86","prebuilts/gcc/linux-x86/x86","prebuilts/gcc/linux-x86/mips","prebuilts/clang/host/linux-x86/clang-r4","prebuilts/clang/host/linux-x86/clang-r3"])]; open(".repo/local_manifests/slim.xml","w").write("<manifest>\n"+"\n".join(f"  <remove-project name=\"{n}\"/>" for n in rm)+"\n  <remove-project name=\"MindTheGapps/vendor_gapps\"/>\n</manifest>\n")'
-          repo sync -c --force-sync --optimized-fetch --no-tags --no-clone-bundle --prune -j1
+          repo sync -c --force-sync --optimized-fetch --no-tags --no-clone-bundle --prune -j8
           df -h /
 
-      - name: Apply Patches and Configure Swap
+      - name: Apply Patches and Configure Memory Safety
         run: |
           GH="https://github.com"
           cd /android/src
           rm -rf LineageOS_gsi
-          git clone "$GH/MisterZtr/LineageOS_gsi.git" -b lineage-23.2 LineageOS_gsi
+          git clone --depth=1 "$GH/MisterZtr/LineageOS_gsi.git" -b lineage-23.2 LineageOS_gsi
           bash LineageOS_gsi/patches/apply-patches.sh .
           rm -rf .repo LineageOS_gsi
           printf '\nfilegroup {\n    name: "trusty_qemu_shared_files",\n    srcs: [],\n}\n' >> device/generic/trusty/Android.bp
           printf '\nfilegroup {\n    name: "trusty_qemu_system_aarch64",\n    srcs: [],\n}\n' >> trusty/vendor/google/aosp/scripts/Android.bp
           find . -maxdepth 5 -name ".git" -exec rm -rf {} + 2>/dev/null || true
-          sudo fallocate -l 8G /android/swapfile
+          sudo modprobe zram || true
+          sudo fallocate -l 10G /android/swapfile
           sudo chmod 600 /android/swapfile
           sudo mkswap /android/swapfile
           sudo swapon /android/swapfile
-          df -h /
+          free -h && df -h /
 
       - name: Compile system.img
         run: |
           cd /android/src
           source build/envsetup.sh
           lunch lineage_arm64_bvN4-bp4a-userdebug || (cd device/phh/treble && bash generate.sh lineage && cd /android/src && lunch lineage_arm64_bvN4-bp4a-userdebug)
-          make systemimage -j2 > /android/tmp/build.log 2>&1 || (df -h /; tail -n 100 /android/tmp/build.log; exit 1)
-          xz -T0 -1 out/target/product/*/system.img
+          make systemimage -j$(nproc) > /android/tmp/build.log 2>&1 || make systemimage -j2 >> /android/tmp/build.log 2>&1 || (df -h /; tail -n 100 /android/tmp/build.log; exit 1)
+          xz -T0 -0 out/target/product/*/system.img
           mv out/target/product/*/system.img.xz /android/lineage-23.2-nov2026-arm64-bvN4.img.xz
 
       - name: Upload Release
