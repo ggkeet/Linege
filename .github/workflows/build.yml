@@ -63,8 +63,9 @@ jobs:
           git clone --depth=1 "$GH/MisterZtr/LineageOS_gsi.git" -b lineage-23.2 LineageOS_gsi
           bash LineageOS_gsi/patches/apply-patches.sh .
           rm -rf .repo LineageOS_gsi
+          touch trusty/vendor/google/aosp/scripts/dummy_qemu
           printf '\nfilegroup {\n    name: "trusty_qemu_shared_files",\n    srcs: [],\n}\n' >> device/generic/trusty/Android.bp
-          printf '\nfilegroup {\n    name: "trusty_qemu_system_aarch64",\n    srcs: [],\n}\n' >> trusty/vendor/google/aosp/scripts/Android.bp
+          printf '\ncc_prebuilt_binary {\n    name: "trusty_qemu_system_aarch64",\n    srcs: ["dummy_qemu"],\n    host_supported: true,\n    device_supported: false,\n}\n' >> trusty/vendor/google/aosp/scripts/Android.bp
           find . -maxdepth 5 -name ".git" -exec rm -rf {} + 2>/dev/null || true
           sudo modprobe zram || true
           sudo fallocate -l 12G /android/swapfile
