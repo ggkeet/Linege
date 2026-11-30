@@ -1,86 +1,260 @@
-name: Build LineageOS 23 GSI system image
+name: Build LineageOS 23.2 GSI (MisterZtr)
 
 on:
   workflow_dispatch:
     inputs:
-      lunch_target:
-        description: "Target for lunch (the same one you used for your GSI, e.g. treble_arm64_bvN-userdebug)"
-        required: true
-      manifest_url:
-        description: "Manifest repo"
-        required: true
-        default: "https://github.com/LineageOS/android.git"
-      branch:
-        description: "Branch"
-        required: true
-        default: "lineage-23.0"
+      variant:
+        description: "Image to build"
+        type: choice
+        default: bvN4
+        options:
+          - bvN4
+          - bgN4
+          - bvNE
+          - bgNE
+      attempt:
+        description: "Leave this as 1"
+        type: string
+        default: "1"
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: lineage-gsi-build
+  cancel-in-progress: false
+
+env:
+  MAX_ATTEMPTS: "4"
+  BUILD_LIMIT_MIN: "320"
+  VARIANT: ${{ inputs.variant }}
 
 jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 360
+    defaults:
+      run:
+        shell: bash
 
     steps:
-      - name: Free up disk space and add swap
+      - name: Remember start time
+        run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
+
+      - name: Free disk space and add swap
         uses: easimon/maximize-build-space@master
         with:
-          root-reserve-mb: 4096
-          swap-size-mb: 16384
+          root-reserve-mb: 8192
+          swap-size-mb: 10240
           remove-dotnet: "true"
-          remove-android: "true"
           remove-haskell: "true"
           remove-codeql: "true"
           remove-docker-images: "true"
+          remove-android: "false"
 
-      - name: Install build dependencies
+      - name: Prepare machine
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          df -h / "$GITHUB_WORKSPACE"
+          free -h
+          nproc
+
+      - name: Install build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y bc bison build-essential ccache curl flex \
-            g++-multilib gcc-multilib git git-lfs gnupg gperf imagemagick \
-            protobuf-compiler python3-protobuf lib32readline-dev lib32z1-dev \
-            libdw-dev libelf-dev libgnutls28-dev lz4 libssl-dev libxml2 \
-            libxml2-utils lzop pngcrush rsync schedtool squashfs-tools \
-            xsltproc zip zlib1g-dev python3
-          mkdir -p ~/bin
-          curl -s https://storage.googleapis.com/git-repo-downloads/repo > ~/bin/repo
-          chmod a+x ~/bin/repo
-          git config --global user.name "builder"
-          git config --global user.email "builder@example.com"
+          sudo apt-get install -y \
+            bc bison build-essential ccache curl flex g++-multilib gcc-multilib \
+            git git-lfs gnupg gperf imagemagick lib32readline-dev lib32z1-dev \
+            libdw-dev libelf-dev libgnutls28-dev libssl-dev libxml2 libxml2-utils \
+            lz4 lzop pngcrush protobuf-compiler python3 python3-protobuf rsync \
+            schedtool squashfs-tools xsltproc zip unzip xz-utils p7zip-full zlib1g-dev
+          mkdir -p "$HOME/bin"
+          curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o "$HOME/bin/repo"
+          chmod +x "$HOME/bin/repo"
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+          git config --global user.name "gsi-builder"
+          git config --global user.email "gsi-builder@users.noreply.github.com"
+          git config --global color.ui false
           git lfs install
 
-      - name: Sync source (shallow)
+      - name: Restore compiler cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-los23-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ccache-los23-
+
+      - name: Download source
         working-directory: ${{ github.workspace }}
         run: |
-          export PATH=~/bin:$PATH
-          mkdir lineage && cd lineage
-          repo init -u "${{ inputs.manifest_url }}" -b "${{ inputs.branch }}" --git-lfs --depth=1
-          repo sync -c -j4 --force-sync --no-clone-bundle --no-tags --optimized-fetch --prune
+          mkdir -p LineageOS .ccache
+          cd LineageOS
+          repo init -u https://github.com/LineageOS/android.git -b lineage-23.2 --git-lfs --depth=1
+          git clone https://github.com/MisterZtr/treble_manifest.git .repo/local_manifests -b lineage-23.2
+          ok=0
+          for i in 1 2 3 4; do
+            if repo sync -c --force-sync --optimized-fetch --no-tags --no-clone-bundle --prune -j4; then
+              ok=1
+              break
+            fi
+            echo "repo sync failed (try $i of 4), waiting 60 s"
+            sleep 60
+          done
+          if [ "$ok" != 1 ]; then
+            echo "::error::repo sync kept failing. Just run the workflow again."
+            exit 1
+          fi
+
+      - name: Apply MisterZtr patches
+        working-directory: ${{ github.workspace }}/LineageOS
+        run: |
+          set +e
+          bash LineageOS_gsi/patches/apply-patches.sh . 2>&1 | tee "$RUNNER_TEMP/patches.log"
+          echo "apply-patches exit code: ${PIPESTATUS[0]}"
+          if grep -qE "Patch failed at|CONFLICT" "$RUNNER_TEMP/patches.log"; then
+            echo "::error::A patch did not apply. Open this step's log and look for Patch failed at."
+            exit 1
+          fi
+
+      - name: Build treble_app
+        working-directory: ${{ github.workspace }}/LineageOS
+        run: |
+          if [ ! -d treble_app ]; then
+            echo "No treble_app folder, skipping."
+            exit 0
+          fi
+          JDK="${JAVA_HOME_17_X64:-}"
+          if [ -z "$JDK" ] || [ ! -x "$JDK/bin/java" ]; then
+            sudo apt-get install -y openjdk-17-jdk-headless
+            JDK=/usr/lib/jvm/java-17-openjdk-amd64
+          fi
+          export JAVA_HOME="$JDK"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          java -version
+          cd treble_app
+          ./build.sh
 
       - name: Build system image
-        working-directory: ${{ github.workspace }}/lineage
+        id: build
+        shell: bash {0}
+        working-directory: ${{ github.workspace }}/LineageOS
         run: |
           export USE_CCACHE=1
           export CCACHE_EXEC=/usr/bin/ccache
-          ccache -M 20G
+          export CCACHE_DIR="$GITHUB_WORKSPACE/.ccache"
+          export CCACHE_COMPRESS=1
+          export CCACHE_MAXSIZE=8G
+          unset JAVA_HOME
+
           source build/envsetup.sh
-          lunch "${{ inputs.lunch_target }}"
-          mka systemimage -j4
+          ccache -M 8G -F 0
+          if ! breakfast "lineage_arm64_${VARIANT}-bp4a-userdebug"; then
+            echo "status=error" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
 
-      - name: Show the security patch inside the build
+          LEFT=$(( BUILD_LIMIT_MIN * 60 - ( $(date +%s) - JOB_START ) ))
+          if [ "$LEFT" -lt 1200 ]; then
+            echo "Not enough time left in this run, continuing in the next one."
+            echo "status=timeout" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "Build time budget: $(( LEFT / 60 )) minutes"
+
+          timeout --signal=INT --kill-after=180 "$LEFT" make systemimage -j"$(nproc --all)"
+          RC=$?
+
+          IMG=$(ls out/target/product/*/system.img 2>/dev/null | head -n1)
+          if [ "$RC" -eq 0 ] && [ -n "$IMG" ]; then
+            STATUS=success
+          elif [ "$RC" -eq 124 ] || [ "$RC" -eq 137 ]; then
+            STATUS=timeout
+          else
+            STATUS=error
+            echo "---- last lines of out/error.log ----"
+            tail -n 80 out/error.log 2>/dev/null
+          fi
+          echo "status=$STATUS" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Save compiler cache
         if: always()
-        working-directory: ${{ github.workspace }}/lineage
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-los23-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Package image
+        if: steps.build.outputs.status == 'success'
+        working-directory: ${{ github.workspace }}/LineageOS
         run: |
-          grep -r "security_patch" out/target/product/*/system/build.prop || true
+          IMG=$(ls out/target/product/*/system.img | head -n1)
+          NAME="lineage-23.2-$(date +%Y%m%d)-arm64_${VARIANT}"
+          DIST="$GITHUB_WORKSPACE/dist"
+          mkdir -p "$DIST"
+          { grep -h "security_patch" out/target/product/*/system/build.prop || true; } | tee "$RUNNER_TEMP/security-patch.txt"
+          xz -T0 -3 -c "$IMG" > "$DIST/$NAME.img.xz"
+          ( cd "$DIST" && sha256sum "$NAME.img.xz" > "$NAME.img.xz.sha256" )
+          {
+            echo "Unofficial LineageOS 23.2 GSI (${VARIANT}), built from MisterZtr/LineageOS_gsi (lineage-23.2)."
+            echo
+            echo "Security patch info inside this image:"
+            echo '```'
+            cat "$RUNNER_TEMP/security-patch.txt"
+            echo '```'
+            echo
+            echo "Decompress with: xz -d ${NAME}.img.xz"
+          } > "$RUNNER_TEMP/notes.md"
+          echo "NAME=$NAME" >> "$GITHUB_ENV"
+          ls -lh "$DIST"
 
-      - name: Show error log on failure
-        if: failure()
-        working-directory: ${{ github.workspace }}/lineage
-        run: tail -n 80 out/error.log || true
-
-      - name: Upload system image
-        if: success()
+      - name: Upload image
+        if: steps.build.outputs.status == 'success'
         uses: actions/upload-artifact@v4
         with:
-          name: system-img
-          path: ${{ github.workspace }}/lineage/out/target/product/*/system.img
+          name: lineage-23.2-arm64_${{ inputs.variant }}
+          path: ${{ github.workspace }}/dist/*
           compression-level: 0
+          retention-days: 14
+
+      - name: Publish release
+        if: steps.build.outputs.status == 'success'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "gsi-${NAME}-${GITHUB_RUN_ID}" "$GITHUB_WORKSPACE"/dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$NAME" \
+            --notes-file "$RUNNER_TEMP/notes.md"
+
+      - name: Summary
+        if: always()
+        run: |
+          S="${{ steps.build.outputs.status }}"
+          {
+            case "$S" in
+              success) echo "DONE. Download the image from this run's Artifacts or from the Releases page." ;;
+              timeout) echo "NOT FINISHED YET (normal). Attempt ${{ inputs.attempt }} of $MAX_ATTEMPTS. The compiler cache was saved and the next attempt starts by itself." ;;
+              error)   echo "BUILD ERROR. Copy the last lines of the Build system image step and send them for help." ;;
+              *)       echo "Stopped before the build started. Open the red step to see why." ;;
+            esac
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Start the next attempt
+        if: steps.build.outputs.status == 'timeout' && fromJSON(inputs.attempt) < fromJSON(env.MAX_ATTEMPTS)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh workflow run "${{ github.workflow }}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --ref "${{ github.ref_name }}" \
+            -f variant="$VARIANT" \
+            -f attempt="$(( ${{ inputs.attempt }} + 1 ))"
+
+      - name: Fail the job if the build had an error
+        if: steps.build.outputs.status == 'error'
+        run: exit 1
