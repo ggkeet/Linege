@@ -1,4 +1,4 @@
-name: Build LineageOS 23.2 GSI (MisterZtr)
+name: Build LineageOS 23.2 GSI (optimized)
 
 on:
   workflow_dispatch:
@@ -26,9 +26,10 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  MAX_ATTEMPTS: "4"
+  MAX_ATTEMPTS: "5"
   BUILD_LIMIT_MIN: "320"
   VARIANT: ${{ inputs.variant }}
+  GIT_TERMINAL_PROMPT: "0"
 
 jobs:
   build:
@@ -42,11 +43,23 @@ jobs:
       - name: Remember start time
         run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
 
+      - name: Remove unused software
+        run: |
+          df -h /
+          sudo rm -rf /opt/hostedtoolcache /usr/share/swift /usr/local/share/boost \
+            /usr/local/share/chromium /usr/local/share/powershell /usr/local/share/vcpkg \
+            /usr/local/julia* /usr/local/graalvm /usr/lib/google-cloud-sdk /usr/lib/mono \
+            /usr/lib/firefox /opt/google /opt/microsoft /opt/az /usr/share/miniconda \
+            /usr/local/lib/android/sdk/ndk /usr/local/lib/android/sdk/cmake \
+            /usr/lib/jvm/temurin-8* /usr/lib/jvm/temurin-11* /usr/lib/jvm/temurin-21*
+          sudo docker image prune --all --force || true
+          df -h /
+
       - name: Free disk space and add swap
         uses: easimon/maximize-build-space@master
         with:
-          root-reserve-mb: 8192
-          swap-size-mb: 10240
+          root-reserve-mb: 6144
+          swap-size-mb: 8192
           remove-dotnet: "true"
           remove-haskell: "true"
           remove-codeql: "true"
@@ -56,11 +69,20 @@ jobs:
       - name: Prepare machine
         run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          mkdir -p "$GITHUB_WORKSPACE/tmp" "$GITHUB_WORKSPACE/.ccache"
+          echo "TMPDIR=$GITHUB_WORKSPACE/tmp" >> "$GITHUB_ENV"
           df -h / "$GITHUB_WORKSPACE"
           free -h
-          nproc
+          FREE=$(df --output=avail -BG "$GITHUB_WORKSPACE" | tail -n 1 | tr -dc '0-9')
+          echo "Free space for the build: ${FREE} GB"
+          if [ "$FREE" -lt 80 ]; then
+            echo "::error::Only ${FREE} GB free. Is the repo public and is the runner ubuntu-24.04?"
+            exit 1
+          fi
 
       - name: Install build tools
+        env:
+          TOKEN: ${{ github.token }}
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -70,12 +92,17 @@ jobs:
             lz4 lzop pngcrush protobuf-compiler python3 python3-protobuf rsync \
             schedtool squashfs-tools xsltproc zip unzip xz-utils p7zip-full zlib1g-dev
           mkdir -p "$HOME/bin"
-          curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o "$HOME/bin/repo"
+          curl -fsSL --retry 5 --retry-delay 5 https://storage.googleapis.com/git-repo-downloads/repo -o "$HOME/bin/repo"
           chmod +x "$HOME/bin/repo"
           echo "$HOME/bin" >> "$GITHUB_PATH"
           git config --global user.name "gsi-builder"
           git config --global user.email "gsi-builder@users.noreply.github.com"
           git config --global color.ui false
+          git config --global http.version HTTP/1.1
+          git config --global http.postBuffer 524288000
+          git config --global http.lowSpeedLimit 0
+          git config --global http.lowSpeedTime 999999
+          git config --global url."https://x-access-token:${TOKEN}@github.com/".insteadOf "https://github.com/"
           git lfs install
 
       - name: Restore compiler cache
@@ -89,23 +116,49 @@ jobs:
       - name: Download source
         working-directory: ${{ github.workspace }}
         run: |
-          mkdir -p LineageOS .ccache
+          retry() {
+            n=0
+            until "$@"; do
+              n=$((n + 1))
+              if [ "$n" -ge 5 ]; then
+                return 1
+              fi
+              echo "Retry $n of 5: $*"
+              sleep 20
+            done
+          }
+          mkdir -p LineageOS
           cd LineageOS
-          repo init -u https://github.com/LineageOS/android.git -b lineage-23.2 --git-lfs --depth=1
-          git clone https://github.com/MisterZtr/treble_manifest.git .repo/local_manifests -b lineage-23.2
+          init_ok=0
+          for url in https://gerrit.googlesource.com/git-repo https://github.com/GerritCodeReview/git-repo; do
+            if repo init -u https://github.com/LineageOS/android.git -b lineage-23.2 --git-lfs --depth=1 --no-repo-verify --repo-url "$url"; then
+              init_ok=1
+              break
+            fi
+            echo "repo init failed with $url"
+            rm -rf .repo
+          done
+          if [ "$init_ok" != 1 ]; then
+            echo "::error::repo init failed. Just run the workflow again."
+            exit 1
+          fi
+          retry bash -c 'rm -rf .repo/local_manifests; git clone https://github.com/MisterZtr/treble_manifest.git .repo/local_manifests -b lineage-23.2'
           ok=0
-          for i in 1 2 3 4; do
-            if repo sync -c --force-sync --optimized-fetch --no-tags --no-clone-bundle --prune -j4; then
+          for j in 4 4 2 2 1 1; do
+            if repo sync -c --force-sync --optimized-fetch --no-tags --no-clone-bundle --prune --retry-fetches=3 -j"$j" 2>&1 | tee -a "$RUNNER_TEMP/sync.log"; then
               ok=1
               break
             fi
-            echo "repo sync failed (try $i of 4), waiting 60 s"
-            sleep 60
+            echo "repo sync did not finish with -j$j, waiting 45 s and trying again"
+            sleep 45
           done
           if [ "$ok" != 1 ]; then
-            echo "::error::repo sync kept failing. Just run the workflow again."
+            echo "Projects that failed:"
+            grep -E "error:|fatal:|Cannot fetch" "$RUNNER_TEMP/sync.log" | sort -u | head -n 40
+            echo "::error::repo sync kept failing. Send me the list above."
             exit 1
           fi
+          df -h "$GITHUB_WORKSPACE"
 
       - name: Apply MisterZtr patches
         working-directory: ${{ github.workspace }}/LineageOS
@@ -136,6 +189,16 @@ jobs:
           cd treble_app
           ./build.sh
 
+      - name: Check free space
+        run: |
+          df -h "$GITHUB_WORKSPACE"
+          FREE=$(df --output=avail -BG "$GITHUB_WORKSPACE" | tail -n 1 | tr -dc '0-9')
+          echo "Free space before building: ${FREE} GB"
+          if [ "$FREE" -lt 30 ]; then
+            echo "::error::Only ${FREE} GB left after downloading the source. The build needs about 40 GB."
+            exit 1
+          fi
+
       - name: Build system image
         id: build
         shell: bash {0}
@@ -145,11 +208,12 @@ jobs:
           export CCACHE_EXEC=/usr/bin/ccache
           export CCACHE_DIR="$GITHUB_WORKSPACE/.ccache"
           export CCACHE_COMPRESS=1
-          export CCACHE_MAXSIZE=8G
+          export CCACHE_MAXSIZE=6G
+          export TMPDIR="$GITHUB_WORKSPACE/tmp"
           unset JAVA_HOME
 
           source build/envsetup.sh
-          ccache -M 8G -F 0
+          ccache -M 6G -F 0
           if ! breakfast "lineage_arm64_${VARIANT}-bp4a-userdebug"; then
             echo "status=error" >> "$GITHUB_OUTPUT"
             exit 0
@@ -175,7 +239,11 @@ jobs:
             STATUS=error
             echo "---- last lines of out/error.log ----"
             tail -n 80 out/error.log 2>/dev/null
+            if grep -qs "No space left on device" out/error.log out/soong.log; then
+              echo "OUT OF DISK SPACE: the build volume was too small for this build."
+            fi
           fi
+          df -h "$GITHUB_WORKSPACE"
           echo "status=$STATUS" >> "$GITHUB_OUTPUT"
           exit 0
 
