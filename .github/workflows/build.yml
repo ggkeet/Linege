@@ -79,9 +79,12 @@ jobs:
           export SOONG_GEN_COMPDB=false
           export _JAVA_OPTIONS="-Xmx4g"
           export NINJA_ARGS="-j2"
+          if [ ! -f device/phh/treble/lineage_arm64_bvN4.mk ]; then
+            cd device/phh/treble && bash generate.sh lineage && cd /android/src
+          fi
           source build/envsetup.sh
-          lunch lineage_arm64_bvN4-bp4a-userdebug || (cd device/phh/treble && bash generate.sh lineage && cd /android/src && lunch lineage_arm64_bvN4-bp4a-userdebug)
-          timeout 260m make systemimage -j2 > /android/tmp/build.log 2>&1 || [ $? -eq 124 ] || (tail -n 100 /android/tmp/build.log; exit 1)
+          lunch lineage_arm64_bvN4-bp4a-userdebug
+          timeout 260m mka systemimage -j2 > /android/tmp/build.log 2>&1 || [ $? -eq 124 ] || (tail -n 100 /android/tmp/build.log; exit 1)
 
       - name: Save Ccache for Stage 2
         uses: actions/cache/save@v4
