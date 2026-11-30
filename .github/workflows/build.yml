@@ -52,6 +52,7 @@ jobs:
           git clone --depth=1 "$GH/MisterZtr/treble_manifest.git" -b lineage-23.2 .repo/local_manifests
           python3 -c 'import xml.etree.ElementTree as ET; t=ET.parse(".repo/manifests/default.xml"); rm=[p.get("name") for p in t.findall(".//project") if any(k in (p.get("name") or "") for k in ["darwin","windows","emulator","chromium-webview/prebuilt/arm","chromium-webview/prebuilt/x86","prebuilts/gcc/linux-x86/x86","prebuilts/gcc/linux-x86/mips","prebuilts/clang/host/linux-x86/clang-r4","prebuilts/clang/host/linux-x86/clang-r3"])]; open(".repo/local_manifests/slim.xml","w").write("<manifest>\n"+"\n".join(f"  <remove-project name=\"{n}\"/>" for n in rm)+"\n  <remove-project name=\"MindTheGapps/vendor_gapps\"/>\n</manifest>\n")'
           repo sync -c --force-sync --optimized-fetch --no-tags --no-clone-bundle --prune -j12
+          rm -rf LineageOS_gsi
           git clone --depth=1 "$GH/MisterZtr/LineageOS_gsi.git" -b lineage-23.2 LineageOS_gsi
           bash LineageOS_gsi/patches/apply-patches.sh .
           rm -rf .repo LineageOS_gsi
@@ -143,6 +144,7 @@ jobs:
           git clone --depth=1 "$GH/MisterZtr/treble_manifest.git" -b lineage-23.2 .repo/local_manifests
           python3 -c 'import xml.etree.ElementTree as ET; t=ET.parse(".repo/manifests/default.xml"); rm=[p.get("name") for p in t.findall(".//project") if any(k in (p.get("name") or "") for k in ["darwin","windows","emulator","chromium-webview/prebuilt/arm","chromium-webview/prebuilt/x86","prebuilts/gcc/linux-x86/x86","prebuilts/gcc/linux-x86/mips","prebuilts/clang/host/linux-x86/clang-r4","prebuilts/clang/host/linux-x86/clang-r3"])]; open(".repo/local_manifests/slim.xml","w").write("<manifest>\n"+"\n".join(f"  <remove-project name=\"{n}\"/>" for n in rm)+"\n  <remove-project name=\"MindTheGapps/vendor_gapps\"/>\n</manifest>\n")'
           repo sync -c --force-sync --optimized-fetch --no-tags --no-clone-bundle --prune -j12
+          rm -rf LineageOS_gsi
           git clone --depth=1 "$GH/MisterZtr/LineageOS_gsi.git" -b lineage-23.2 LineageOS_gsi
           bash LineageOS_gsi/patches/apply-patches.sh .
           rm -rf .repo LineageOS_gsi
