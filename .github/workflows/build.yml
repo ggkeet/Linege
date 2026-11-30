@@ -160,10 +160,13 @@ jobs:
         run: |
           cd /android/src
           FREE_GB=$(df --output=avail -BG / | tail -n1 | tr -dc '0-9')
-          echo "Free space on /: ${FREE_GB}G"
-          if [ "$FREE_GB" -lt 60 ]; then
-            echo "::error::Less than 60G free before compiling; the build would likely run out of disk."
+          echo "Free space on /: ${FREE_GB}G (checked after source sync, so the tree is already on disk)"
+          du -sh /android/src /android/ccache 2>/dev/null || true
+          if [ "$FREE_GB" -lt 20 ]; then
+            echo "::error::Only ${FREE_GB}G free before compiling; out/ needs roughly 20G or more."
             exit 1
+          elif [ "$FREE_GB" -lt 35 ]; then
+            echo "::warning::Only ${FREE_GB}G free. The build may run out of disk late in the compile."
           fi
           for f in build/envsetup.sh device/phh/treble/generate.sh device/generic/trusty/Android.bp; do
             [ -f "$f" ] || { echo "::error::Missing expected file: $f"; exit 1; }
