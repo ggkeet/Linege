@@ -1,10 +1,9 @@
-name: Build LineageOS 23.2 GSI (optimized)
-
+name: Build LineageOS 23.2 GSI
 on:
   workflow_dispatch:
     inputs:
       variant:
-        description: "Image to build"
+        description: "GSI Variant to build"
         type: choice
         default: bvN4
         options:
@@ -26,343 +25,166 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  MAX_ATTEMPTS: "5"
-  BUILD_LIMIT_MIN: "320"
+  MAX_ATTEMPTS: "4"
+  BUILD_LIMIT_MIN: "310"
   VARIANT: ${{ inputs.variant }}
   GIT_TERMINAL_PROMPT: "0"
 
 jobs:
   build:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-22.04
     timeout-minutes: 360
-    defaults:
-      run:
-        shell: bash
-
     steps:
       - name: Remember start time
         run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
 
-      - name: Remove unused software
-        run: |
-          df -h /
-          sudo rm -rf /opt/hostedtoolcache /usr/share/dotnet /usr/local/.ghcup /opt/ghc \
-            /usr/share/swift /usr/local/share/boost /usr/local/share/chromium \
-            /usr/local/share/powershell /usr/local/share/vcpkg /usr/local/julia* \
-            /usr/local/graalvm /usr/lib/google-cloud-sdk /usr/lib/mono /usr/lib/firefox \
-            /opt/google /opt/microsoft /opt/az /usr/share/miniconda \
-            /usr/local/lib/android/sdk/ndk /usr/local/lib/android/sdk/cmake \
-            /usr/lib/jvm/temurin-8* /usr/lib/jvm/temurin-11* /usr/lib/jvm/temurin-21*
-          sudo docker image prune --all --force || true
-          df -h /
-
-      - name: Try compressed disk pool
-        id: pool
-        continue-on-error: true
-        run: |
-          set +e
-          cleanup() {
-            sudo umount "$GITHUB_WORKSPACE" 2>/dev/null
-            sudo swapoff /mnt/swapfile 2>/dev/null
-            for d in $(losetup -a | grep "pool" | cut -d: -f1); do
-              sudo losetup -d "$d"
-            done
-            sudo rm -f /mnt/pool.img /mnt/swapfile /root-pool.img
-            echo "ok=false" >> "$GITHUB_OUTPUT"
-            echo "Compressed pool not used, the normal method will run instead."
-          }
-          SWAP_MB=8192
-          ROOT_FREE=$(df -BM --output=avail / | tail -n 1 | tr -dc '0-9')
-          MNT_FREE=$(df -BM --output=avail /mnt | tail -n 1 | tr -dc '0-9')
-          if [ -z "$ROOT_FREE" ] || [ -z "$MNT_FREE" ]; then
-            cleanup
-            exit 0
-          fi
-          ROOT_POOL=$((ROOT_FREE - 8192))
-          MNT_POOL=$((MNT_FREE - SWAP_MB - 1024))
-          echo "Root free: ${ROOT_FREE} MB, temp disk free: ${MNT_FREE} MB"
-          if [ "$ROOT_POOL" -lt 10240 ] || [ "$MNT_POOL" -lt 10240 ]; then
-            cleanup
-            exit 0
-          fi
-          sudo apt-get update -y && sudo apt-get install -y btrfs-progs || { cleanup; exit 0; }
-          sudo modprobe btrfs || { cleanup; exit 0; }
-          sudo fallocate -l "${SWAP_MB}M" /mnt/swapfile && sudo chmod 600 /mnt/swapfile && sudo mkswap /mnt/swapfile && sudo swapon /mnt/swapfile || { cleanup; exit 0; }
-          sudo fallocate -l "${MNT_POOL}M" /mnt/pool.img || { cleanup; exit 0; }
-          sudo fallocate -l "${ROOT_POOL}M" /root-pool.img || { cleanup; exit 0; }
-          L1=$(sudo losetup -f --show /mnt/pool.img) || { cleanup; exit 0; }
-          L2=$(sudo losetup -f --show /root-pool.img) || { cleanup; exit 0; }
-          sudo mkfs.btrfs -f -d single -m single "$L1" "$L2" || { cleanup; exit 0; }
-          sudo mount -o compress=zstd:1,noatime,nodiscard "$L1" "$GITHUB_WORKSPACE" || { cleanup; exit 0; }
-          sudo chown "$(id -u):$(id -g)" "$GITHUB_WORKSPACE" || true
-          df -h "$GITHUB_WORKSPACE" || true
-          echo "ok=true" >> "$GITHUB_OUTPUT"
-
-      - name: Free disk space and add swap
-        if: steps.pool.outputs.ok != 'true'
-        uses: easimon/maximize-build-space@master
+      - name: Free Disk Space (Action)
+        uses: jlumbroso/free-disk-space@main
         with:
-          root-reserve-mb: 6144
-          swap-size-mb: 8192
-          remove-dotnet: "true"
-          remove-haskell: "true"
-          remove-codeql: "true"
-          remove-docker-images: "true"
-          remove-android: "false"
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
 
-      - name: Prepare machine
+      - name: Deep Clean, Memory Protection, and Tools
         run: |
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
-          mkdir -p "$GITHUB_WORKSPACE/tmp" "$GITHUB_WORKSPACE/.ccache"
-          echo "TMPDIR=$GITHUB_WORKSPACE/tmp" >> "$GITHUB_ENV"
-          df -h / "$GITHUB_WORKSPACE"
-          free -h
-          FREE=$(df --output=avail -BG "$GITHUB_WORKSPACE" | tail -n 1 | tr -dc '0-9')
-          echo "Free space for the build: ${FREE} GB"
-          if [ "$FREE" -lt 70 ]; then
-            echo "::error::Only ${FREE} GB free. Is the repo public and is the runner ubuntu-24.04?"
-            exit 1
-          fi
+          GH="https://github.com"
+          sudo systemctl stop systemd-oomd || true
+          sudo systemctl disable systemd-oomd || true
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/share/swift /usr/local/.ghcup /usr/local/share/powershell /usr/local/share/chromium /usr/local/share/boost /usr/local/lib/node_modules /usr/local/julia* /usr/share/az* /usr/local/aws* /usr/local/google-cloud-sdk /var/lib/docker/* /var/lib/snapd/* /usr/share/doc /usr/share/man /usr/share/icons /var/log/*.gz /var/log/journal/*
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends ccache bc bison build-essential curl flex g++-multilib gcc-multilib git git-lfs gnupg gperf imagemagick lib32ncurses5-dev lib32readline-dev lib32z1-dev libelf-dev liblz4-tool libncurses6 libncurses-dev libsdl1.2-dev libssl-dev libxml2 libxml2-utils lzop pngcrush rsync schedtool squashfs-tools xsltproc zip zlib1g-dev python3 python-is-python3 xz-utils ca-certificates
+          sudo apt-get clean && sudo rm -rf /var/lib/apt/lists/*
+          git clone --depth=1 "$GH/GerritCodeReview/git-repo.git" /tmp/git-repo
+          sudo cp /tmp/git-repo/repo /usr/local/bin/repo
+          sudo chmod a+x /usr/local/bin/repo
+          rm -rf /tmp/git-repo
+          sudo mkdir -p /android/src /android/tmp /android/ccache /android/home_data
+          sudo chmod 1777 /android/tmp
+          sudo chown -R $USER:$USER /android
+          for dir in .cache .local .android .gradle .cargo .rustup; do
+            rm -rf "$HOME/$dir"
+            mkdir -p "/android/home_data/$dir"
+            ln -s "/android/home_data/$dir" "$HOME/$dir"
+          done
+          sudo fallocate -l 12G /android/swapfile
+          sudo chmod 600 /android/swapfile
+          sudo mkswap /android/swapfile
+          sudo swapon /android/swapfile
+          sudo sysctl -w vm.swappiness=80
+          for pid in $(pgrep -f "Runner\."); do sudo sh -c "echo -1000 > /proc/$pid/oom_score_adj" || true; done
+          echo "TMPDIR=/android/tmp" >> "$GITHUB_ENV"
+          echo "XDG_CACHE_HOME=/android/home_data/.cache" >> "$GITHUB_ENV"
+          df -h /
 
-      - name: Install build tools
-        env:
-          TOKEN: ${{ github.token }}
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            bc bison build-essential ccache curl flex g++-multilib gcc-multilib \
-            git git-lfs gnupg gperf imagemagick lib32readline-dev lib32z1-dev \
-            libdw-dev libelf-dev libgnutls28-dev libssl-dev libxml2 libxml2-utils \
-            lz4 lzop pngcrush protobuf-compiler python3 python3-protobuf rsync \
-            schedtool squashfs-tools xsltproc zip unzip xz-utils p7zip-full zlib1g-dev
-          mkdir -p "$HOME/bin"
-          curl -fsSL --retry 5 --retry-delay 5 https://storage.googleapis.com/git-repo-downloads/repo -o "$HOME/bin/repo"
-          chmod +x "$HOME/bin/repo"
-          echo "$HOME/bin" >> "$GITHUB_PATH"
-          git config --global user.name "gsi-builder"
-          git config --global user.email "gsi-builder@users.noreply.github.com"
-          git config --global color.ui false
-          git config --global http.version HTTP/1.1
-          git config --global http.postBuffer 524288000
-          git config --global http.lowSpeedLimit 0
-          git config --global http.lowSpeedTime 999999
-          git config --global url."https://x-access-token:${TOKEN}@github.com/".insteadOf "https://github.com/"
-          git lfs install
-
-      - name: Restore compiler cache
+      - name: Restore Compiler Cache
         uses: actions/cache/restore@v4
         with:
-          path: ${{ github.workspace }}/.ccache
-          key: ccache-los23-${{ github.run_id }}-${{ github.run_attempt }}
+          path: /android/ccache
+          key: ccache-los23-${{ inputs.variant }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            ccache-los23-
+            ccache-los23-${{ inputs.variant }}-
 
-      - name: Download source
-        working-directory: ${{ github.workspace }}
+      - name: Sync Slim LineageOS 23.2 Source
         run: |
-          retry() {
-            n=0
-            until "$@"; do
-              n=$((n + 1))
-              if [ "$n" -ge 5 ]; then
-                return 1
-              fi
-              echo "Retry $n of 5: $*"
-              sleep 20
-            done
-          }
-          mkdir -p LineageOS
-          cd LineageOS
-          init_ok=0
-          for url in https://gerrit.googlesource.com/git-repo https://github.com/GerritCodeReview/git-repo; do
-            if repo init -u https://github.com/LineageOS/android.git -b lineage-23.2 --git-lfs --depth=1 --no-repo-verify --repo-url "$url"; then
-              init_ok=1
-              break
-            fi
-            echo "repo init failed with $url"
-            rm -rf .repo
-          done
-          if [ "$init_ok" != 1 ]; then
-            echo "::error::repo init failed. Just run the workflow again."
-            exit 1
-          fi
-          retry bash -c 'rm -rf .repo/local_manifests; git clone https://github.com/MisterZtr/treble_manifest.git .repo/local_manifests -b lineage-23.2'
-          ok=0
-          for j in 4 4 2 2 1 1; do
-            if repo sync -c --force-sync --optimized-fetch --no-tags --no-clone-bundle --prune --retry-fetches=3 -j"$j" 2>&1 | tee -a "$RUNNER_TEMP/sync.log"; then
-              ok=1
-              break
-            fi
-            echo "repo sync did not finish with -j$j, waiting 45 s and trying again"
-            sleep 45
-          done
-          if [ "$ok" != 1 ]; then
-            echo "Projects that failed:"
-            grep -E "error:|fatal:|Cannot fetch" "$RUNNER_TEMP/sync.log" | sort -u | head -n 40
-            echo "::error::repo sync kept failing. Send me the list above."
-            exit 1
-          fi
-          df -h "$GITHUB_WORKSPACE"
+          GH="https://github.com"
+          cd /android/src
+          git config --global user.name "Builder"
+          git config --global user.email "builder@github.com"
+          repo init -u "$GH/LineageOS/android.git" -b lineage-23.2 --git-lfs --depth=1
+          git clone --depth=1 "$GH/MisterZtr/treble_manifest.git" -b lineage-23.2 .repo/local_manifests
+          python3 -c 'import xml.etree.ElementTree as ET; t=ET.parse(".repo/manifests/default.xml"); rm=[p.get("name") for p in t.findall(".//project") if any(k in (p.get("name") or "") for k in ["darwin","windows","emulator","chromium-webview/prebuilt/arm","chromium-webview/prebuilt/x86","prebuilts/gcc/linux-x86/x86","prebuilts/gcc/linux-x86/mips","prebuilts/clang/host/linux-x86/clang-r4","prebuilts/clang/host/linux-x86/clang-r3"])]; gapps = "" if "${{ inputs.variant }}".startswith("bg") else "  <remove-project name=\"MindTheGapps/vendor_gapps\"/>\n"; open(".repo/local_manifests/slim.xml","w").write("<manifest>\n"+"\n".join(f"  <remove-project name=\"{n}\"/>" for n in rm)+"\n"+gapps+"</manifest>\n")'
+          repo sync -c --force-sync --optimized-fetch --no-tags --no-clone-bundle --prune -j12
+          df -h /
 
-      - name: Apply MisterZtr patches
-        working-directory: ${{ github.workspace }}/LineageOS
+      - name: Apply Patches and Trusty Stubs
         run: |
-          set +e
-          bash LineageOS_gsi/patches/apply-patches.sh . 2>&1 | tee "$RUNNER_TEMP/patches.log"
-          echo "apply-patches exit code: ${PIPESTATUS[0]}"
-          if grep -qE "Patch failed at|CONFLICT" "$RUNNER_TEMP/patches.log"; then
-            echo "::error::A patch did not apply. Open this step's log and look for Patch failed at."
-            exit 1
-          fi
+          GH="https://github.com"
+          cd /android/src
+          rm -rf LineageOS_gsi
+          git clone --depth=1 "$GH/MisterZtr/LineageOS_gsi.git" -b lineage-23.2 LineageOS_gsi
+          bash LineageOS_gsi/patches/apply-patches.sh .
+          rm -rf .repo LineageOS_gsi
+          touch trusty/vendor/google/aosp/scripts/dummy_qemu
+          printf '\nfilegroup {\n    name: "trusty_qemu_shared_files",\n    srcs: [],\n}\n' >> device/generic/trusty/Android.bp
+          printf '\ncc_prebuilt_binary {\n    name: "trusty_qemu_system_aarch64",\n    srcs: ["dummy_qemu"],\n    host_supported: true,\n    device_supported: false,\n}\n' >> trusty/vendor/google/aosp/scripts/Android.bp
+          find . -maxdepth 5 -name ".git" -exec rm -rf {} + 2>/dev/null || true
+          df -h /
 
-      - name: Build treble_app
-        working-directory: ${{ github.workspace }}/LineageOS
-        run: |
-          if [ ! -d treble_app ]; then
-            echo "No treble_app folder, skipping."
-            exit 0
-          fi
-          JDK="${JAVA_HOME_17_X64:-}"
-          if [ -z "$JDK" ] || [ ! -x "$JDK/bin/java" ]; then
-            sudo apt-get install -y openjdk-17-jdk-headless
-            JDK=/usr/lib/jvm/java-17-openjdk-amd64
-          fi
-          export JAVA_HOME="$JDK"
-          export PATH="$JAVA_HOME/bin:$PATH"
-          java -version
-          cd treble_app
-          ./build.sh
-
-      - name: Build system image
+      - name: Compile system.img
         id: build
-        shell: bash {0}
-        working-directory: ${{ github.workspace }}/LineageOS
         run: |
+          cd /android/src
           export USE_CCACHE=1
           export CCACHE_EXEC=/usr/bin/ccache
-          export CCACHE_DIR="$GITHUB_WORKSPACE/.ccache"
+          export CCACHE_DIR=/android/ccache
           export CCACHE_COMPRESS=1
-          export CCACHE_MAXSIZE=6G
-          export TMPDIR="$GITHUB_WORKSPACE/tmp"
-          unset JAVA_HOME
-
+          ccache -M 9G
+          export WITH_DEXPREOPT=false
+          export SKIP_ABI_CHECKS=true
+          export SOONG_GEN_COMPDB=false
+          export _JAVA_OPTIONS="-Xmx4g"
+          export NINJA_ARGS="-j2"
+          if [ ! -f "device/phh/treble/lineage_arm64_${VARIANT}.mk" ]; then
+            cd device/phh/treble && bash generate.sh lineage && cd /android/src
+          fi
           source build/envsetup.sh
-          ccache -M 6G -F 0
-          if ! breakfast "lineage_arm64_${VARIANT}-bp4a-userdebug"; then
-            echo "status=error" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          FREE=$(df --output=avail -BG "$GITHUB_WORKSPACE" | tail -n 1 | tr -dc '0-9')
-          echo "Free space before compiling: ${FREE} GB"
-          if [ "$FREE" -lt 58 ]; then
-            echo "Low on space: removing git history, it is not needed to compile."
-            rm -rf .repo/project-objects
-            df -h "$GITHUB_WORKSPACE"
-            FREE=$(df --output=avail -BG "$GITHUB_WORKSPACE" | tail -n 1 | tr -dc '0-9')
-          fi
-          if [ "$FREE" -lt 25 ]; then
-            echo "OUT OF DISK SPACE: only ${FREE} GB left before compiling."
-            echo "status=error" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
+          lunch "lineage_arm64_${VARIANT}-bp4a-userdebug"
 
           LEFT=$(( BUILD_LIMIT_MIN * 60 - ( $(date +%s) - JOB_START ) ))
           if [ "$LEFT" -lt 1200 ]; then
-            echo "Not enough time left in this run, continuing in the next one."
             echo "status=timeout" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          echo "Build time budget: $(( LEFT / 60 )) minutes"
 
-          timeout --signal=INT --kill-after=180 "$LEFT" make systemimage -j"$(nproc --all)"
+          (while true; do sleep 180; echo "=== $(date +%H:%M:%S) | RAM/Swap: $(free -h | awk '/Mem:/{print $3"/"$2}') $(free -h | awk '/Swap:/{print $3"/"$2}') | Disk: $(df -h / | awk 'NR==2{print $4}') | $(grep -E '^\[ *[0-9]+%' /android/tmp/build.log | tail -n 1) ==="; done) &
+          MON_PID=$!
+
+          set +e
+          timeout --signal=INT --kill-after=180 "$LEFT" make systemimage -j2 > /android/tmp/build.log 2>&1
           RC=$?
+          set -e
+          kill $MON_PID 2>/dev/null || true
 
           IMG=$(ls out/target/product/*/system.img 2>/dev/null | head -n1)
           if [ "$RC" -eq 0 ] && [ -n "$IMG" ]; then
-            STATUS=success
-          elif [ "$RC" -eq 124 ] || [ "$RC" -eq 137 ]; then
-            STATUS=timeout
+            echo "status=success" >> "$GITHUB_OUTPUT"
+          elif [ "$RC" -eq 124 ] || [ "$RC" -eq 137 ] || [ "$RC" -eq 130 ]; then
+            echo "status=timeout" >> "$GITHUB_OUTPUT"
           else
-            STATUS=error
-            echo "---- last lines of out/error.log ----"
-            tail -n 80 out/error.log 2>/dev/null
-            if grep -qs "No space left on device" out/error.log out/soong.log; then
-              echo "OUT OF DISK SPACE: the build volume was too small for this build."
-            fi
+            tail -n 100 /android/tmp/build.log
+            echo "status=error" >> "$GITHUB_OUTPUT"
+            exit 1
           fi
-          df -h "$GITHUB_WORKSPACE"
-          echo "status=$STATUS" >> "$GITHUB_OUTPUT"
-          exit 0
 
-      - name: Save compiler cache
+      - name: Save Compiler Cache
         if: always()
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
-          path: ${{ github.workspace }}/.ccache
-          key: ccache-los23-${{ github.run_id }}-${{ github.run_attempt }}
+          path: /android/ccache
+          key: ccache-los23-${{ inputs.variant }}-${{ github.run_id }}-${{ github.run_attempt }}
 
-      - name: Package image
+      - name: Package and Upload Release
         if: steps.build.outputs.status == 'success'
-        working-directory: ${{ github.workspace }}/LineageOS
-        run: |
-          IMG=$(ls out/target/product/*/system.img | head -n1)
-          NAME="lineage-23.2-$(date +%Y%m%d)-arm64_${VARIANT}"
-          DIST="$GITHUB_WORKSPACE/dist"
-          mkdir -p "$DIST"
-          { grep -h "security_patch" out/target/product/*/system/build.prop || true; } | tee "$RUNNER_TEMP/security-patch.txt"
-          xz -T0 -3 -c "$IMG" > "$DIST/$NAME.img.xz"
-          ( cd "$DIST" && sha256sum "$NAME.img.xz" > "$NAME.img.xz.sha256" )
-          {
-            echo "Unofficial LineageOS 23.2 GSI (${VARIANT}), built from MisterZtr/LineageOS_gsi (lineage-23.2)."
-            echo
-            echo "Security patch info inside this image:"
-            echo '```'
-            cat "$RUNNER_TEMP/security-patch.txt"
-            echo '```'
-            echo
-            echo "Decompress with: xz -d ${NAME}.img.xz"
-          } > "$RUNNER_TEMP/notes.md"
-          echo "NAME=$NAME" >> "$GITHUB_ENV"
-          ls -lh "$DIST"
-
-      - name: Upload image
-        if: steps.build.outputs.status == 'success'
-        uses: actions/upload-artifact@v4
-        with:
-          name: lineage-23.2-arm64_${{ inputs.variant }}
-          path: ${{ github.workspace }}/dist/*
-          compression-level: 0
-          retention-days: 14
-
-      - name: Publish release
-        if: steps.build.outputs.status == 'success'
-        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "gsi-${NAME}-${GITHUB_RUN_ID}" "$GITHUB_WORKSPACE"/dist/* \
+          cd /android/src
+          IMG=$(ls out/target/product/*/system.img | head -n1)
+          NAME="lineage-23.2-$(date +%Y%m%d)-arm64_${VARIANT}"
+          mkdir -p /android/dist
+          xz -T0 -1 -c "$IMG" > "/android/dist/${NAME}.img.xz"
+          (cd /android/dist && sha256sum "${NAME}.img.xz" > "${NAME}.img.xz.sha256")
+          gh release create "gsi-${NAME}-${GITHUB_RUN_ID}" /android/dist/* \
             --repo "$GITHUB_REPOSITORY" \
+            --target "${{ github.ref_name }}" \
             --title "$NAME" \
-            --notes-file "$RUNNER_TEMP/notes.md"
+            --notes "LineageOS 23.2 GSI (${VARIANT}) built automatically."
 
-      - name: Summary
-        if: always()
-        run: |
-          S="${{ steps.build.outputs.status }}"
-          P="${{ steps.pool.outputs.ok }}"
-          {
-            echo "Disk method: $( [ "$P" = true ] && echo compressed || echo normal )"
-            case "$S" in
-              success) echo "DONE. Download the image from this run's Artifacts or from the Releases page." ;;
-              timeout) echo "NOT FINISHED YET (normal). Attempt ${{ inputs.attempt }} of $MAX_ATTEMPTS. The compiler cache was saved and the next attempt starts by itself." ;;
-              error)   echo "BUILD ERROR. Copy the last lines of the Build system image step and send them for help." ;;
-              *)       echo "Stopped before the build started. Open the red step to see why." ;;
-            esac
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Start the next attempt
+      - name: Auto-Continue Next Attempt if Timed Out
         if: steps.build.outputs.status == 'timeout' && fromJSON(inputs.attempt) < fromJSON(env.MAX_ATTEMPTS)
         env:
           GH_TOKEN: ${{ github.token }}
@@ -372,7 +194,3 @@ jobs:
             --ref "${{ github.ref_name }}" \
             -f variant="$VARIANT" \
             -f attempt="$(( ${{ inputs.attempt }} + 1 ))"
-
-      - name: Fail the job if the build had an error
-        if: steps.build.outputs.status == 'error'
-        run: exit 1
