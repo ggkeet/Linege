@@ -4,9 +4,9 @@ on:
 permissions:
   contents: write
 jobs:
-  build:
+  stage1:
     runs-on: ubuntu-22.04
-    timeout-minutes: 360
+    timeout-minutes: 350
     steps:
       - name: Free Disk Space
         uses: jlumbroso/free-disk-space@main
@@ -19,19 +19,19 @@ jobs:
           docker-images: true
           swap-storage: true
 
-      - name: Deep Clean and Setup Build Environment
+      - name: Setup Environment
         run: |
           GH="https://github.com"
           sudo systemctl stop systemd-oomd || true
           sudo systemctl disable systemd-oomd || true
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/share/swift /usr/local/.ghcup /usr/local/share/powershell /usr/local/share/chromium /usr/local/share/boost /usr/local/lib/node_modules /usr/local/julia* /usr/share/az* /usr/local/aws* /usr/local/google-cloud-sdk /var/lib/docker/* /var/lib/snapd/* /usr/share/doc /usr/share/man /usr/share/icons /var/log/*.gz /var/log/journal/*
-          sudo apt-get update && sudo apt-get install -y --no-install-recommends bc bison build-essential curl flex g++-multilib gcc-multilib git git-lfs gnupg gperf imagemagick lib32ncurses5-dev lib32readline-dev lib32z1-dev libelf-dev liblz4-tool libncurses6 libncurses-dev libsdl1.2-dev libssl-dev libxml2 libxml2-utils lzop pngcrush rsync schedtool squashfs-tools xsltproc zip zlib1g-dev python3 python-is-python3 xz-utils ca-certificates
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends ccache bc bison build-essential curl flex g++-multilib gcc-multilib git git-lfs gnupg gperf imagemagick lib32ncurses5-dev lib32readline-dev lib32z1-dev libelf-dev liblz4-tool libncurses6 libncurses-dev libsdl1.2-dev libssl-dev libxml2 libxml2-utils lzop pngcrush rsync schedtool squashfs-tools xsltproc zip zlib1g-dev python3 python-is-python3 xz-utils ca-certificates
           sudo apt-get clean && sudo rm -rf /var/lib/apt/lists/*
           git clone --depth=1 "$GH/GerritCodeReview/git-repo.git" /tmp/git-repo
           sudo cp /tmp/git-repo/repo /usr/local/bin/repo
           sudo chmod a+x /usr/local/bin/repo
           rm -rf /tmp/git-repo
-          sudo mkdir -p /android/src /android/tmp /android/home_data
+          sudo mkdir -p /android/src /android/tmp /android/ccache /android/home_data
           sudo chmod 1777 /android/tmp
           sudo chown -R $USER:$USER /android
           for dir in .cache .local .android .gradle .cargo .rustup; do
@@ -41,9 +41,8 @@ jobs:
           done
           echo "TMPDIR=/android/tmp" >> $GITHUB_ENV
           echo "XDG_CACHE_HOME=/android/home_data/.cache" >> $GITHUB_ENV
-          df -h /
 
-      - name: Sync Slim LineageOS 23.2 Source
+      - name: Sync and Patch Source
         run: |
           GH="https://github.com"
           cd /android/src
@@ -53,13 +52,97 @@ jobs:
           git clone --depth=1 "$GH/MisterZtr/treble_manifest.git" -b lineage-23.2 .repo/local_manifests
           python3 -c 'import xml.etree.ElementTree as ET; t=ET.parse(".repo/manifests/default.xml"); rm=[p.get("name") for p in t.findall(".//project") if any(k in (p.get("name") or "") for k in ["darwin","windows","emulator","chromium-webview/prebuilt/arm","chromium-webview/prebuilt/x86","prebuilts/gcc/linux-x86/x86","prebuilts/gcc/linux-x86/mips","prebuilts/clang/host/linux-x86/clang-r4","prebuilts/clang/host/linux-x86/clang-r3"])]; open(".repo/local_manifests/slim.xml","w").write("<manifest>\n"+"\n".join(f"  <remove-project name=\"{n}\"/>" for n in rm)+"\n  <remove-project name=\"MindTheGapps/vendor_gapps\"/>\n</manifest>\n")'
           repo sync -c --force-sync --optimized-fetch --no-tags --no-clone-bundle --prune -j12
-          df -h /
+          git clone --depth=1 "$GH/MisterZtr/LineageOS_gsi.git" -b lineage-23.2 LineageOS_gsi
+          bash LineageOS_gsi/patches/apply-patches.sh .
+          rm -rf .repo LineageOS_gsi
+          touch trusty/vendor/google/aosp/scripts/dummy_qemu
+          printf '\nfilegroup {\n    name: "trusty_qemu_shared_files",\n    srcs: [],\n}\n' >> device/generic/trusty/Android.bp
+          printf '\ncc_prebuilt_binary {\n    name: "trusty_qemu_system_aarch64",\n    srcs: ["dummy_qemu"],\n    host_supported: true,\n    device_supported: false,\n}\n' >> trusty/vendor/google/aosp/scripts/Android.bp
+          find . -maxdepth 5 -name ".git" -exec rm -rf {} + 2>/dev/null || true
 
-      - name: Apply Patches and Configure Memory Safety
+      - name: Compile Part 1 (Up to 4.5 Hours)
+        run: |
+          cd /android/src
+          sudo fallocate -l 12G /android/swapfile
+          sudo chmod 600 /android/swapfile
+          sudo mkswap /android/swapfile
+          sudo swapon /android/swapfile
+          sudo sysctl -w vm.swappiness=80
+          for pid in $(pgrep -f "Runner\."); do sudo sh -c "echo -1000 > /proc/$pid/oom_score_adj" || true; done
+          export USE_CCACHE=1
+          export CCACHE_EXEC=/usr/bin/ccache
+          export CCACHE_DIR=/android/ccache
+          ccache -M 8G
+          export WITH_DEXPREOPT=false
+          export SKIP_ABI_CHECKS=true
+          export SOONG_GEN_COMPDB=false
+          export _JAVA_OPTIONS="-Xmx4g"
+          export NINJA_ARGS="-j2"
+          source build/envsetup.sh
+          lunch lineage_arm64_bvN4-bp4a-userdebug || (cd device/phh/treble && bash generate.sh lineage && cd /android/src && lunch lineage_arm64_bvN4-bp4a-userdebug)
+          timeout 260m make systemimage -j2 > /android/tmp/build.log 2>&1 || [ $? -eq 124 ] || (tail -n 100 /android/tmp/build.log; exit 1)
+
+      - name: Save Ccache for Stage 2
+        uses: actions/cache/save@v4
+        with:
+          path: /android/ccache
+          key: los-ccache-${{ github.run_id }}
+
+  stage2:
+    needs: stage1
+    runs-on: ubuntu-22.04
+    timeout-minutes: 350
+    steps:
+      - name: Free Disk Space
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+
+      - name: Setup Environment
+        run: |
+          GH="https://github.com"
+          sudo systemctl stop systemd-oomd || true
+          sudo systemctl disable systemd-oomd || true
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/share/swift /usr/local/.ghcup /usr/local/share/powershell /usr/local/share/chromium /usr/local/share/boost /usr/local/lib/node_modules /usr/local/julia* /usr/share/az* /usr/local/aws* /usr/local/google-cloud-sdk /var/lib/docker/* /var/lib/snapd/* /usr/share/doc /usr/share/man /usr/share/icons /var/log/*.gz /var/log/journal/*
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends ccache bc bison build-essential curl flex g++-multilib gcc-multilib git git-lfs gnupg gperf imagemagick lib32ncurses5-dev lib32readline-dev lib32z1-dev libelf-dev liblz4-tool libncurses6 libncurses-dev libsdl1.2-dev libssl-dev libxml2 libxml2-utils lzop pngcrush rsync schedtool squashfs-tools xsltproc zip zlib1g-dev python3 python-is-python3 xz-utils ca-certificates
+          sudo apt-get clean && sudo rm -rf /var/lib/apt/lists/*
+          git clone --depth=1 "$GH/GerritCodeReview/git-repo.git" /tmp/git-repo
+          sudo cp /tmp/git-repo/repo /usr/local/bin/repo
+          sudo chmod a+x /usr/local/bin/repo
+          rm -rf /tmp/git-repo
+          sudo mkdir -p /android/src /android/tmp /android/ccache /android/home_data
+          sudo chmod 1777 /android/tmp
+          sudo chown -R $USER:$USER /android
+          for dir in .cache .local .android .gradle .cargo .rustup; do
+            rm -rf "$HOME/$dir"
+            mkdir -p "/android/home_data/$dir"
+            ln -s "/android/home_data/$dir" "$HOME/$dir"
+          done
+          echo "TMPDIR=/android/tmp" >> $GITHUB_ENV
+          echo "XDG_CACHE_HOME=/android/home_data/.cache" >> $GITHUB_ENV
+
+      - name: Restore Ccache from Stage 1
+        uses: actions/cache/restore@v4
+        with:
+          path: /android/ccache
+          key: los-ccache-${{ github.run_id }}
+
+      - name: Sync, Patch, and Finish Compile
         run: |
           GH="https://github.com"
           cd /android/src
-          rm -rf LineageOS_gsi
+          git config --global user.name "Builder"
+          git config --global user.email "builder@github.com"
+          repo init -u "$GH/LineageOS/android.git" -b lineage-23.2 --git-lfs --depth=1
+          git clone --depth=1 "$GH/MisterZtr/treble_manifest.git" -b lineage-23.2 .repo/local_manifests
+          python3 -c 'import xml.etree.ElementTree as ET; t=ET.parse(".repo/manifests/default.xml"); rm=[p.get("name") for p in t.findall(".//project") if any(k in (p.get("name") or "") for k in ["darwin","windows","emulator","chromium-webview/prebuilt/arm","chromium-webview/prebuilt/x86","prebuilts/gcc/linux-x86/x86","prebuilts/gcc/linux-x86/mips","prebuilts/clang/host/linux-x86/clang-r4","prebuilts/clang/host/linux-x86/clang-r3"])]; open(".repo/local_manifests/slim.xml","w").write("<manifest>\n"+"\n".join(f"  <remove-project name=\"{n}\"/>" for n in rm)+"\n  <remove-project name=\"MindTheGapps/vendor_gapps\"/>\n</manifest>\n")'
+          repo sync -c --force-sync --optimized-fetch --no-tags --no-clone-bundle --prune -j12
           git clone --depth=1 "$GH/MisterZtr/LineageOS_gsi.git" -b lineage-23.2 LineageOS_gsi
           bash LineageOS_gsi/patches/apply-patches.sh .
           rm -rf .repo LineageOS_gsi
@@ -72,28 +155,3 @@ jobs:
           sudo mkswap /android/swapfile
           sudo swapon /android/swapfile
           sudo sysctl -w vm.swappiness=80
-          for pid in $(pgrep -f "Runner\."); do sudo sh -c "echo -1000 > /proc/$pid/oom_score_adj" || true; done
-          free -h && df -h /
-
-      - name: Compile system.img
-        run: |
-          cd /android/src
-          export WITH_DEXPREOPT=false
-          export SKIP_ABI_CHECKS=true
-          export SOONG_GEN_COMPDB=false
-          export _JAVA_OPTIONS="-Xmx4g"
-          export NINJA_ARGS="-j2"
-          source build/envsetup.sh
-          lunch lineage_arm64_bvN4-bp4a-userdebug || (cd device/phh/treble && bash generate.sh lineage && cd /android/src && lunch lineage_arm64_bvN4-bp4a-userdebug)
-          (while true; do sleep 180; echo "=== $(date +%H:%M:%S) | RAM/Swap: $(free -h | awk '/Mem:/{print $3"/"$2}') $(free -h | awk '/Swap:/{print $3"/"$2}') | Disk: $(df -h / | awk 'NR==2{print $4}') | $(grep -E '^\[ *[0-9]+%' /android/tmp/build.log | tail -n 1) ==="; done) &
-          MON_PID=$!
-          make systemimage -j2 > /android/tmp/build.log 2>&1 || (kill $MON_PID 2>/dev/null; df -h /; tail -n 100 /android/tmp/build.log; exit 1)
-          kill $MON_PID 2>/dev/null || true
-          xz -T0 -0 out/target/product/*/system.img
-          mv out/target/product/*/system.img.xz /android/lineage-23.2-nov2026-arm64-bvN4.img.xz
-
-      - name: Upload Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: nov2026-${{ github.run_number }}
-          files: /android/lineage-23.2-nov2026-arm64-bvN4.img.xz
