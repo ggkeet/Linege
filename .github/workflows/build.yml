@@ -102,10 +102,8 @@ jobs:
           tree = ET.parse(".repo/manifests/default.xml")
 
           # Substring matches (host/OS-specific stuff a Linux arm64 GSI never needs)
-          substrings = [
-              "darwin", "windows", "emulator", "external/deqp",
-              "prebuilts/gcc/linux-x86/x86", "prebuilts/gcc/linux-x86/mips",
-          ]
+          # Conservative list: host-OS prebuilts only. Add more once a build works.
+          substrings = ["darwin", "windows", "prebuilts/gcc/linux-x86/mips"]
           # Anchored matches, so the arm64 / x86_64 webview prebuilts are kept
           anchored = [
               re.compile(r"chromium-webview[/_]prebuilt[/_]arm$"),
@@ -127,8 +125,23 @@ jobs:
           with open(".repo/local_manifests/slim.xml", "w") as f:
               f.write("\n".join(lines) + "\n")
           print(f"slim manifest: removing {len(removed)} projects")
+          for n in removed:
+              print(f"  - {n}")
           PY
-          repo sync -c --force-sync --optimized-fetch --no-tags --no-clone-bundle --prune -j12
+          SYNC_OK=0
+          for JOBS in 12 6 3; do
+            echo "=== repo sync with -j${JOBS} ==="
+            if repo sync -c --force-sync --optimized-fetch --no-tags --no-clone-bundle --prune -j"${JOBS}"; then
+              SYNC_OK=1
+              break
+            fi
+            echo "repo sync failed with -j${JOBS}, retrying in 30s"
+            sleep 30
+          done
+          if [ "$SYNC_OK" -ne 1 ]; then
+            echo "::error::repo sync failed. Search the log above for lines starting with 'error:' or 'fatal:' to find the failing project."
+            exit 1
+          fi
           df -h /
 
       - name: Apply Patches, Strip Git, and Create Swap
@@ -194,6 +207,14 @@ jobs:
           source build/envsetup.sh
           lunch "lineage_arm64_${VARIANT}-bp4a-userdebug"
 
+          # Fail fast (before hours of compiling) if the image is not ext4.
+          FS_TYPE=$(get_build_var BOARD_SYSTEMIMAGE_FILE_SYSTEM_TYPE)
+          echo "System image filesystem type: ${FS_TYPE}"
+          if [ "$FS_TYPE" != "ext4" ]; then
+            echo "::error::System image is configured as '${FS_TYPE}', not ext4."
+            exit 1
+          fi
+
           LEFT=$(( BUILD_LIMIT_MIN * 60 - ( $(date +%s) - JOB_START ) ))
           if [ "$LEFT" -lt 1200 ]; then
             echo "status=timeout" >> "$GITHUB_OUTPUT"
@@ -247,6 +268,29 @@ jobs:
           cd /android/src
           IMG=$(ls out/target/product/*/system.img | head -n1)
           NAME="lineage-23.2-$(date +%Y%m%d)-arm64_${VARIANT}"
+          # Verify the built image really is ext4 (works for sparse and raw images).
+          RAW="$IMG"
+          if [ "$(head -c4 "$IMG" | od -An -tx1 | tr -d ' \n')" = "3aff26ed" ]; then
+            SIMG2IMG=$(ls out/host/linux-x86/bin/simg2img 2>/dev/null | head -n1 || true)
+            [ -n "$SIMG2IMG" ] || SIMG2IMG=$(command -v simg2img || true)
+            if [ -n "$SIMG2IMG" ]; then
+              "$SIMG2IMG" "$IMG" /android/tmp/system.raw
+              RAW=/android/tmp/system.raw
+            else
+              echo "::warning::Sparse image but simg2img not found; skipping filesystem check"
+              RAW=""
+            fi
+          fi
+          if [ -n "$RAW" ]; then
+            MAGIC=$(dd if="$RAW" bs=1 skip=1080 count=2 2>/dev/null | od -An -tx1 | tr -d ' \n')
+            rm -f /android/tmp/system.raw
+            if [ "$MAGIC" != "53ef" ]; then
+              echo "::error::system.img is not ext4 (bytes at offset 1080: ${MAGIC:-none})."
+              exit 1
+            fi
+            echo "Verified: system.img is ext4"
+          fi
+
           mkdir -p /android/dist
           xz -T0 -6 -c "$IMG" > "/android/dist/${NAME}.img.xz"
 
