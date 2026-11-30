@@ -46,16 +46,60 @@ jobs:
       - name: Remove unused software
         run: |
           df -h /
-          sudo rm -rf /opt/hostedtoolcache /usr/share/swift /usr/local/share/boost \
-            /usr/local/share/chromium /usr/local/share/powershell /usr/local/share/vcpkg \
-            /usr/local/julia* /usr/local/graalvm /usr/lib/google-cloud-sdk /usr/lib/mono \
-            /usr/lib/firefox /opt/google /opt/microsoft /opt/az /usr/share/miniconda \
+          sudo rm -rf /opt/hostedtoolcache /usr/share/dotnet /usr/local/.ghcup /opt/ghc \
+            /usr/share/swift /usr/local/share/boost /usr/local/share/chromium \
+            /usr/local/share/powershell /usr/local/share/vcpkg /usr/local/julia* \
+            /usr/local/graalvm /usr/lib/google-cloud-sdk /usr/lib/mono /usr/lib/firefox \
+            /opt/google /opt/microsoft /opt/az /usr/share/miniconda \
             /usr/local/lib/android/sdk/ndk /usr/local/lib/android/sdk/cmake \
             /usr/lib/jvm/temurin-8* /usr/lib/jvm/temurin-11* /usr/lib/jvm/temurin-21*
           sudo docker image prune --all --force || true
           df -h /
 
+      - name: Try compressed disk pool
+        id: pool
+        continue-on-error: true
+        run: |
+          set +e
+          cleanup() {
+            sudo umount "$GITHUB_WORKSPACE" 2>/dev/null
+            sudo swapoff /mnt/swapfile 2>/dev/null
+            for d in $(losetup -a | grep "pool" | cut -d: -f1); do
+              sudo losetup -d "$d"
+            done
+            sudo rm -f /mnt/pool.img /mnt/swapfile /root-pool.img
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            echo "Compressed pool not used, the normal method will run instead."
+          }
+          SWAP_MB=8192
+          ROOT_FREE=$(df -BM --output=avail / | tail -n 1 | tr -dc '0-9')
+          MNT_FREE=$(df -BM --output=avail /mnt | tail -n 1 | tr -dc '0-9')
+          if [ -z "$ROOT_FREE" ] || [ -z "$MNT_FREE" ]; then
+            cleanup
+            exit 0
+          fi
+          ROOT_POOL=$((ROOT_FREE - 8192))
+          MNT_POOL=$((MNT_FREE - SWAP_MB - 1024))
+          echo "Root free: ${ROOT_FREE} MB, temp disk free: ${MNT_FREE} MB"
+          if [ "$ROOT_POOL" -lt 10240 ] || [ "$MNT_POOL" -lt 10240 ]; then
+            cleanup
+            exit 0
+          fi
+          sudo apt-get update -y && sudo apt-get install -y btrfs-progs || { cleanup; exit 0; }
+          sudo modprobe btrfs || { cleanup; exit 0; }
+          sudo fallocate -l "${SWAP_MB}M" /mnt/swapfile && sudo chmod 600 /mnt/swapfile && sudo mkswap /mnt/swapfile && sudo swapon /mnt/swapfile || { cleanup; exit 0; }
+          sudo fallocate -l "${MNT_POOL}M" /mnt/pool.img || { cleanup; exit 0; }
+          sudo fallocate -l "${ROOT_POOL}M" /root-pool.img || { cleanup; exit 0; }
+          L1=$(sudo losetup -f --show /mnt/pool.img) || { cleanup; exit 0; }
+          L2=$(sudo losetup -f --show /root-pool.img) || { cleanup; exit 0; }
+          sudo mkfs.btrfs -f -d single -m single "$L1" "$L2" || { cleanup; exit 0; }
+          sudo mount -o compress=zstd:1,noatime,nodiscard "$L1" "$GITHUB_WORKSPACE" || { cleanup; exit 0; }
+          sudo chown "$(id -u):$(id -g)" "$GITHUB_WORKSPACE" || true
+          df -h "$GITHUB_WORKSPACE" || true
+          echo "ok=true" >> "$GITHUB_OUTPUT"
+
       - name: Free disk space and add swap
+        if: steps.pool.outputs.ok != 'true'
         uses: easimon/maximize-build-space@master
         with:
           root-reserve-mb: 6144
@@ -75,7 +119,7 @@ jobs:
           free -h
           FREE=$(df --output=avail -BG "$GITHUB_WORKSPACE" | tail -n 1 | tr -dc '0-9')
           echo "Free space for the build: ${FREE} GB"
-          if [ "$FREE" -lt 80 ]; then
+          if [ "$FREE" -lt 70 ]; then
             echo "::error::Only ${FREE} GB free. Is the repo public and is the runner ubuntu-24.04?"
             exit 1
           fi
@@ -189,16 +233,6 @@ jobs:
           cd treble_app
           ./build.sh
 
-      - name: Check free space
-        run: |
-          df -h "$GITHUB_WORKSPACE"
-          FREE=$(df --output=avail -BG "$GITHUB_WORKSPACE" | tail -n 1 | tr -dc '0-9')
-          echo "Free space before building: ${FREE} GB"
-          if [ "$FREE" -lt 30 ]; then
-            echo "::error::Only ${FREE} GB left after downloading the source. The build needs about 40 GB."
-            exit 1
-          fi
-
       - name: Build system image
         id: build
         shell: bash {0}
@@ -215,6 +249,20 @@ jobs:
           source build/envsetup.sh
           ccache -M 6G -F 0
           if ! breakfast "lineage_arm64_${VARIANT}-bp4a-userdebug"; then
+            echo "status=error" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          FREE=$(df --output=avail -BG "$GITHUB_WORKSPACE" | tail -n 1 | tr -dc '0-9')
+          echo "Free space before compiling: ${FREE} GB"
+          if [ "$FREE" -lt 58 ]; then
+            echo "Low on space: removing git history, it is not needed to compile."
+            rm -rf .repo/project-objects
+            df -h "$GITHUB_WORKSPACE"
+            FREE=$(df --output=avail -BG "$GITHUB_WORKSPACE" | tail -n 1 | tr -dc '0-9')
+          fi
+          if [ "$FREE" -lt 25 ]; then
+            echo "OUT OF DISK SPACE: only ${FREE} GB left before compiling."
             echo "status=error" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -303,7 +351,9 @@ jobs:
         if: always()
         run: |
           S="${{ steps.build.outputs.status }}"
+          P="${{ steps.pool.outputs.ok }}"
           {
+            echo "Disk method: $( [ "$P" = true ] && echo compressed || echo normal )"
             case "$S" in
               success) echo "DONE. Download the image from this run's Artifacts or from the Releases page." ;;
               timeout) echo "NOT FINISHED YET (normal). Attempt ${{ inputs.attempt }} of $MAX_ATTEMPTS. The compiler cache was saved and the next attempt starts by itself." ;;
