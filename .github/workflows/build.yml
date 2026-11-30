@@ -25,7 +25,7 @@ jobs:
           sudo systemctl stop systemd-oomd || true
           sudo systemctl disable systemd-oomd || true
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/share/swift /usr/local/.ghcup /usr/local/share/powershell /usr/local/share/chromium /usr/local/share/boost /usr/local/lib/node_modules /usr/local/julia* /usr/share/az* /usr/local/aws* /usr/local/google-cloud-sdk /var/lib/docker/* /var/lib/snapd/* /usr/share/doc /usr/share/man /usr/share/icons /var/log/*.gz /var/log/journal/*
-          sudo apt-get update && sudo apt-get install -y --no-install-recommends bc bison build-essential curl flex g++-multilib gcc-multilib git git-lfs gnupg gperf imagemagick lib32ncurses5-dev lib32readline-dev lib32z1-dev libelf-dev liblz4-tool libncurses6 libncurses-dev libsdl1.2-dev libssl-dev libxml2 libxml2-utils lzop pngcrush rsync schedtool squashfs-tools xsltproc zip zlib1g-dev python3 python-is-python3 xz-utils ca-certificates zram-config
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends bc bison build-essential curl flex g++-multilib gcc-multilib git git-lfs gnupg gperf imagemagick lib32ncurses5-dev lib32readline-dev lib32z1-dev libelf-dev liblz4-tool libncurses6 libncurses-dev libsdl1.2-dev libssl-dev libxml2 libxml2-utils lzop pngcrush rsync schedtool squashfs-tools xsltproc zip zlib1g-dev python3 python-is-python3 xz-utils ca-certificates
           sudo apt-get clean && sudo rm -rf /var/lib/apt/lists/*
           git clone --depth=1 "$GH/GerritCodeReview/git-repo.git" /tmp/git-repo
           sudo cp /tmp/git-repo/repo /usr/local/bin/repo
@@ -67,11 +67,12 @@ jobs:
           printf '\nfilegroup {\n    name: "trusty_qemu_shared_files",\n    srcs: [],\n}\n' >> device/generic/trusty/Android.bp
           printf '\ncc_prebuilt_binary {\n    name: "trusty_qemu_system_aarch64",\n    srcs: ["dummy_qemu"],\n    host_supported: true,\n    device_supported: false,\n}\n' >> trusty/vendor/google/aosp/scripts/Android.bp
           find . -maxdepth 5 -name ".git" -exec rm -rf {} + 2>/dev/null || true
-          sudo modprobe zram || true
           sudo fallocate -l 12G /android/swapfile
           sudo chmod 600 /android/swapfile
           sudo mkswap /android/swapfile
           sudo swapon /android/swapfile
+          sudo sysctl -w vm.swappiness=80
+          for pid in $(pgrep -f "Runner\."); do sudo sh -c "echo -1000 > /proc/$pid/oom_score_adj" || true; done
           free -h && df -h /
 
       - name: Compile system.img
@@ -79,6 +80,7 @@ jobs:
           cd /android/src
           export WITH_DEXPREOPT=false
           export SKIP_ABI_CHECKS=true
+          export SOONG_GEN_COMPDB=false
           export _JAVA_OPTIONS="-Xmx4g"
           export NINJA_ARGS="-j1"
           source build/envsetup.sh
