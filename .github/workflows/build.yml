@@ -64,7 +64,7 @@ jobs:
       - name: Maximize build space
         uses: easimon/maximize-build-space@fc881a613ad2a34aca9c9624518214ebc21dfc0c
         with:
-          root-reserve-mb: 4096
+          root-reserve-mb: 8192
           temp-reserve-mb: 100
           swap-size-mb: 4096
           build-mount-path: /android
@@ -75,9 +75,11 @@ jobs:
           GH="https://github.com"
           sudo systemctl stop systemd-oomd || true
           sudo systemctl disable systemd-oomd || true
+          # Keep downloaded .deb files off the small root disk.
+          sudo mkdir -p /android/apt/partial
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ccache bc bison build-essential curl flex g++-multilib gcc-multilib git git-lfs gnupg gperf imagemagick lib32ncurses-dev lib32readline-dev lib32z1-dev libdw-dev libelf-dev liblz4-tool libncurses6 libncurses-dev libsdl1.2-dev libssl-dev libxml2 libxml2-utils lzop pngcrush rsync schedtool squashfs-tools xsltproc zip zlib1g-dev python3 python-is-python3 xz-utils ca-certificates
-          sudo apt-get clean && sudo rm -rf /var/lib/apt/lists/*
+          sudo apt-get -o Dir::Cache::archives=/android/apt install -y --no-install-recommends ccache bc bison build-essential curl flex g++-multilib gcc-multilib git git-lfs gnupg gperf imagemagick lib32ncurses-dev lib32readline-dev lib32z1-dev libdw-dev libelf-dev liblz4-tool libncurses6 libncurses-dev libsdl1.2-dev libssl-dev libxml2 libxml2-utils lzop pngcrush rsync schedtool squashfs-tools xsltproc zip zlib1g-dev python3 python-is-python3 xz-utils ca-certificates
+          sudo apt-get clean && sudo rm -rf /var/lib/apt/lists/* /android/apt
           git clone --depth=1 "$GH/GerritCodeReview/git-repo.git" /tmp/git-repo
           sudo cp /tmp/git-repo/repo /usr/local/bin/repo
           sudo chmod a+x /usr/local/bin/repo
@@ -93,7 +95,7 @@ jobs:
           for pid in $(pgrep -f "Runner\."); do sudo sh -c "echo -1000 > /proc/$pid/oom_score_adj" || true; done
           echo "TMPDIR=/android/tmp" >> "$GITHUB_ENV"
           echo "XDG_CACHE_HOME=/android/home_data/.cache" >> "$GITHUB_ENV"
-          df -h /android
+          df -h / /android
           free -h
 
       - name: Restore Compiler Cache
@@ -222,6 +224,7 @@ jobs:
           cd /android/src
           FREE_GB=$(df --output=avail -BG /android | tail -n1 | tr -dc '0-9')
           echo "Free space on /android: ${FREE_GB}G (checked after source sync, so the tree is already on disk)"
+          df -h /
           du -sh /android/src /android/ccache 2>/dev/null || true
           if [ "$FREE_GB" -lt 20 ]; then
             echo "::error::Only ${FREE_GB}G free before compiling; out/ needs roughly 20G or more."
@@ -243,11 +246,11 @@ jobs:
           export CCACHE_EXEC=/usr/bin/ccache
           export CCACHE_DIR=/android/ccache
           export CCACHE_COMPRESS=1
-          ccache -M 6G
+          ccache -M 4G
           export WITH_DEXPREOPT=false
           export SKIP_ABI_CHECKS=true
           export SOONG_GEN_COMPDB=false
-          export _JAVA_OPTIONS="-Xmx6g"
+          export _JAVA_OPTIONS="-Xmx6g -Djava.io.tmpdir=/android/tmp"
           export NINJA_ARGS="-j${JOBS}"
           if [ ! -f "device/phh/treble/lineage_arm64_${VARIANT}.mk" ]; then
             (cd device/phh/treble && bash generate.sh lineage)
@@ -270,7 +273,7 @@ jobs:
           fi
 
           : > /android/tmp/build.log
-          (while true; do sleep 180; echo "=== $(date +%H:%M:%S) | RAM/Swap: $(free -h | awk '/Mem:/{print $3"/"$2}') $(free -h | awk '/Swap:/{print $3"/"$2}') | Disk: $(df -h /android | awk 'NR==2{print $4}') | $(grep -E '^\[ *[0-9]+%' /android/tmp/build.log | tail -n 1) ==="; done) &
+          (while true; do sleep 180; echo "=== $(date +%H:%M:%S) | RAM/Swap: $(free -h | awk '/Mem:/{print $3"/"$2}') $(free -h | awk '/Swap:/{print $3"/"$2}') | Disk: $(df -h /android | awk 'NR==2{print $4}') | Root: $(df -h / | awk 'NR==2{print $4}') | $(grep -E '^\[ *[0-9]+%' /android/tmp/build.log | tail -n 1) ==="; done) &
           MON_PID=$!
 
           set +e
