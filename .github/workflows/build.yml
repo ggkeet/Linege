@@ -15,6 +15,10 @@ on:
         description: "Leave this as 1"
         type: string
         default: "1"
+      trim_tests:
+        description: "Remove CTS/VTS/MTS test-suite projects (uses much less RAM). Turn off only if the build then fails."
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -31,6 +35,7 @@ env:
   BUILD_LIMIT_MIN: "310"
   VARIANT: ${{ inputs.variant }}
   ATTEMPT: ${{ inputs.attempt }}
+  TRIM_TESTS: ${{ inputs.trim_tests }}
   GIT_TERMINAL_PROMPT: "0"
 
 jobs:
@@ -201,6 +206,16 @@ jobs:
               re.compile(r"chromium-webview[/_]prebuilt[/_]x86$"),
           ]
 
+          # Test-suite projects are not part of system.img, but their thousands of modules
+          # made Soong's analysis run out of memory on the 16 GB runner.
+          if os.environ.get("TRIM_TESTS", "true") == "true":
+              anchored += [
+                  re.compile(r"^cts$"),
+                  re.compile(r"^test/vts$"),
+                  re.compile(r"^test/mts$"),
+                  re.compile(r"^test/vts-testcase(/|$)"),
+              ]
+
           def hit(p):
               keys = [p.get("name") or "", p.get("path") or ""]
               return any(
@@ -267,8 +282,15 @@ jobs:
           echo "Remaining .git entries: $(find . -name .git 2>/dev/null | wc -l)"
 
           # Swap goes on the separate temporary /mnt disk so it does not use root-disk space.
+          # Use nearly all of it (leaving room for the 2G ccache): the Soong analysis step
+          # filled the old 8G swap completely and the job was killed.
           SWAP=/mnt/swapfile
-          sudo fallocate -l 8G "$SWAP"
+          AVAIL_G=$(df --output=avail -BG /mnt | tail -n1 | tr -dc '0-9')
+          SWAP_G=$(( AVAIL_G - 3 ))
+          [ "$SWAP_G" -gt 14 ] && SWAP_G=14
+          [ "$SWAP_G" -lt 4 ] && SWAP_G=4
+          echo "/mnt has ${AVAIL_G}G free, creating ${SWAP_G}G swap"
+          sudo fallocate -l "${SWAP_G}G" "$SWAP"
           sudo chmod 600 "$SWAP"
           sudo mkswap "$SWAP"
           sudo swapon "$SWAP"
@@ -292,7 +314,11 @@ jobs:
           for f in build/envsetup.sh build/soong/soong_ui.bash device/phh/treble/generate.sh device/generic/trusty/Android.bp; do
             [ -f "$f" ] || { echo "::error::Missing expected file: $f"; exit 1; }
           done
-          echo "Cores: $(nproc), RAM: $(free -g | awk '/Mem:/{print $2}')G"
+          echo "Cores: $(nproc), RAM: $(free -g | awk '/Mem:/{print $2}')G, Swap: $(free -g | awk '/Swap:/{print $2}')G"
+          TOTAL_MEM_G=$(free -g | awk '/Mem:/{r=$2} /Swap:/{s=$2} END{print r+s}')
+          if [ "$TOTAL_MEM_G" -lt 24 ]; then
+            echo "::warning::Only ${TOTAL_MEM_G}G of RAM+swap. Soong's analysis step may run out of memory."
+          fi
 
       - name: Compile system.img
         id: build
@@ -303,7 +329,7 @@ jobs:
           export CCACHE_EXEC=/usr/bin/ccache
           export CCACHE_DIR=/mnt/ccache
           export CCACHE_COMPRESS=1
-          ccache -M 4G
+          ccache -M 2G
           export WITH_DEXPREOPT=false
           export SKIP_ABI_CHECKS=true
           export SOONG_GEN_COMPDB=false
@@ -361,6 +387,17 @@ jobs:
             echo "status=error" >> "$GITHUB_OUTPUT"
             exit 1
           fi
+
+      - name: Explain failure (memory check)
+        if: failure()
+        continue-on-error: true
+        run: |
+          echo "=== Memory at failure ==="
+          free -h
+          echo "=== Kernel out-of-memory messages (if any) ==="
+          sudo dmesg 2>/dev/null | grep -i -E 'out of memory|oom-kill|killed process' | tail -n 10 || true
+          echo "=== Last 30 lines of build log ==="
+          tail -n 30 /android/tmp/build.log 2>/dev/null || true
 
       - name: Save Compiler Cache
         if: always()
@@ -470,7 +507,8 @@ jobs:
               --repo "$GITHUB_REPOSITORY" \
               --ref "${{ github.ref_name }}" \
               -f variant="$VARIANT" \
-              -f attempt="$NEXT"; then
+              -f attempt="$NEXT" \
+              -f trim_tests="$TRIM_TESTS"; then
               echo "Started attempt $NEXT"
               exit 0
             fi
