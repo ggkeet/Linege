@@ -208,12 +208,12 @@ jobs:
 
           # Test-suite projects are not part of system.img, but their thousands of modules
           # made Soong's analysis run out of memory on the 16 GB runner.
+          # NOTE: test/vts-testcase must stay: trusty_aosp_dirgroups needs a dirgroup from it.
           if os.environ.get("TRIM_TESTS", "true") == "true":
               anchored += [
                   re.compile(r"^cts$"),
                   re.compile(r"^test/vts$"),
                   re.compile(r"^test/mts$"),
-                  re.compile(r"^test/vts-testcase(/|$)"),
               ]
 
           def hit(p):
