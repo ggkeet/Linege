@@ -94,6 +94,38 @@ jobs:
           git config --global user.email "builder@github.com"
           repo init -u "$GH/LineageOS/android.git" -b lineage-23.2 --git-lfs --depth=1
           git clone --depth=1 "$GH/MisterZtr/treble_manifest.git" -b lineage-23.2 .repo/local_manifests
+
+          # The manifest pins TrebleDroid/treble_app to a branch ("master") that no
+          # longer exists upstream. Detect the repo's real default branch and patch it.
+          python3 - <<'PY2'
+          import glob, subprocess, sys
+          import xml.etree.ElementTree as ET
+
+          for path in glob.glob(".repo/local_manifests/*.xml"):
+              tree = ET.parse(path)
+              changed = False
+              for p in tree.getroot().iter("project"):
+                  name = p.get("name") or ""
+                  if not name.endswith("/treble_app"):
+                      continue
+                  url = f"https://github.com/{name}"
+                  out = subprocess.run(
+                      ["git", "ls-remote", "--symref", url, "HEAD"],
+                      capture_output=True, text=True,
+                  )
+                  branch = None
+                  for line in out.stdout.splitlines():
+                      if line.startswith("ref: refs/heads/"):
+                          branch = line.split("\t")[0][len("ref: refs/heads/"):]
+                  if not branch:
+                      sys.exit(f"Could not detect the default branch of {url}: {out.stderr}")
+                  print(f"{path}: {name} revision {p.get('revision')} -> {branch}")
+                  p.set("revision", branch)
+                  changed = True
+              if changed:
+                  tree.write(path)
+          PY2
+
           python3 - <<'PY'
           import os, re
           import xml.etree.ElementTree as ET
@@ -131,9 +163,13 @@ jobs:
           SYNC_OK=0
           for JOBS in 12 6 3; do
             echo "=== repo sync with -j${JOBS} ==="
-            if repo sync -c --force-sync --optimized-fetch --no-tags --no-clone-bundle --prune -j"${JOBS}"; then
+            if repo sync -c --force-sync --optimized-fetch --no-tags --no-clone-bundle --prune -j"${JOBS}" 2>&1 | tee /android/tmp/sync.log; then
               SYNC_OK=1
               break
+            fi
+            if grep -q "couldn't find remote ref" /android/tmp/sync.log; then
+              echo "::error::A project in the manifest points to a branch that does not exist (see 'couldn't find remote ref' above). Retrying will not help."
+              exit 1
             fi
             echo "repo sync failed with -j${JOBS}, retrying in 30s"
             sleep 30
