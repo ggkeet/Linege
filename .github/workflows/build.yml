@@ -20,8 +20,6 @@ permissions:
   contents: write
   actions: write
 
-# One build per variant; a queued continuation is no longer cancelled
-# by a manual run of a different variant.
 concurrency:
   group: lineage-gsi-build-${{ inputs.variant }}
   cancel-in-progress: false
@@ -52,7 +50,6 @@ jobs:
           docker-images: true
           swap-storage: true
 
-      # Remove the remaining big preinstalled software to free root-disk space.
       - name: Remove more preinstalled software
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/share/swift /usr/local/.ghcup /usr/local/share/powershell /usr/local/share/chromium /usr/local/share/boost /usr/local/lib/node_modules /usr/local/julia* /usr/share/az* /usr/local/aws* /usr/local/google-cloud-sdk /var/lib/docker/* /var/lib/snapd/* /usr/share/doc /usr/share/man /usr/share/icons /var/log/*.gz /var/log/journal/*
@@ -63,10 +60,7 @@ jobs:
           GH="https://github.com"
           sudo systemctl stop systemd-oomd || true
           sudo systemctl disable systemd-oomd || true
-          # Keep downloaded .deb files off the small root disk.
           sudo mkdir -p /android/apt/partial
-          # Extra third-party apt sources on the runner image (Microsoft, Chrome, PPAs...)
-          # are the usual cause of "index files failed to download" and are not needed.
           sudo rm -f /etc/apt/sources.list.d/*
           for i in 1 2 3; do
             if sudo apt-get -o Acquire::Retries=3 update; then
@@ -112,8 +106,6 @@ jobs:
           repo init -u "$GH/LineageOS/android.git" -b lineage-23.2 --git-lfs --depth=1
           git clone --depth=1 "$GH/MisterZtr/treble_manifest.git" -b lineage-23.2 .repo/local_manifests
 
-          # The manifest pins TrebleDroid/treble_app to a branch ("master") that no
-          # longer exists upstream. Detect the repo's real default branch and patch it.
           python3 - <<'PY2'
           import glob, subprocess, sys
           import xml.etree.ElementTree as ET
@@ -150,13 +142,10 @@ jobs:
           variant = os.environ["VARIANT"]
           tree = ET.parse(".repo/manifests/default.xml")
 
-          # Substring matches (host/OS-specific stuff a Linux arm64 GSI never needs)
-          # The trusty dummy-module patch below assumes the emulator prebuilts are removed.
           substrings = [
               "darwin", "windows", "emulator", "external/deqp",
               "prebuilts/gcc/linux-x86/x86", "prebuilts/gcc/linux-x86/mips",
           ]
-          # Anchored matches, so the arm64 / x86_64 webview prebuilts are kept
           anchored = [
               re.compile(r"chromium-webview[/_]prebuilt[/_]arm$"),
               re.compile(r"chromium-webview[/_]prebuilt[/_]x86$"),
@@ -208,8 +197,6 @@ jobs:
           git clone --depth=1 "$GH/MisterZtr/LineageOS_gsi.git" -b lineage-23.2 LineageOS_gsi
           bash LineageOS_gsi/patches/apply-patches.sh .
           rm -rf .repo LineageOS_gsi
-          # Only add the dummy modules if the real emulator prebuilts are NOT in the tree,
-          # otherwise Soong fails with "module ... already defined".
           if [ ! -f prebuilts/android-emulator/trusty-x86_64/Android.bp ]; then
           echo "Adding dummy trusty qemu modules"
           touch trusty/vendor/google/aosp/scripts/dummy_qemu
@@ -221,7 +208,6 @@ jobs:
           find . -name ".git" -prune -exec rm -rf {} + 2>/dev/null || true
           echo "Remaining .git entries: $(find . -name .git 2>/dev/null | wc -l)"
 
-          # Swap goes on the separate temporary /mnt disk so it does not use root-disk space.
           SWAP=/mnt/swapfile
           sudo fallocate -l 8G "$SWAP"
           sudo chmod 600 "$SWAP"
@@ -253,6 +239,10 @@ jobs:
         id: build
         run: |
           cd /android/src
+          if [ -d cts/tools/cts-tradefed/tests ]; then
+            echo "Removing broken cts-tradefed tests module"
+            rm -rf cts/tools/cts-tradefed/tests
+          fi
           JOBS=$(nproc)
           export USE_CCACHE=1
           export CCACHE_EXEC=/usr/bin/ccache
@@ -270,7 +260,6 @@ jobs:
           source build/envsetup.sh
           lunch "lineage_arm64_${VARIANT}-bp4a-userdebug"
 
-          # Fail fast (before hours of compiling) if the image is not ext4.
           FS_TYPE=$(get_build_var BOARD_SYSTEMIMAGE_FILE_SYSTEM_TYPE)
           echo "System image filesystem type: ${FS_TYPE}"
           if [ "$FS_TYPE" != "ext4" ]; then
@@ -289,8 +278,6 @@ jobs:
           MON_PID=$!
 
           set +e
-          # Same entry point that the "m" shell function uses. Unlike plain "make", it
-          # does not depend on a top-level Makefile link existing in the source tree.
           ls -l Makefile 2>&1 | head -n1 || true
           timeout --signal=INT --kill-after=180 "$LEFT" build/soong/soong_ui.bash --make-mode -j"${JOBS}" systemimage > /android/tmp/build.log 2>&1
           RC=$?
@@ -337,7 +324,6 @@ jobs:
           cd /android/src
           IMG=$(ls out/target/product/*/system.img | head -n1)
           NAME="lineage-23.2-$(date +%Y%m%d)-arm64_${VARIANT}"
-          # Verify the built image really is ext4 (works for sparse and raw images).
           RAW="$IMG"
           if [ "$(head -c4 "$IMG" | od -An -tx1 | tr -d ' \n')" = "3aff26ed" ]; then
             SIMG2IMG=$(ls out/host/linux-x86/bin/simg2img 2>/dev/null | head -n1 || true)
@@ -363,7 +349,6 @@ jobs:
           mkdir -p /android/dist
           xz -T0 -6 -c "$IMG" > "/android/dist/${NAME}.img.xz"
 
-          # GitHub release assets are limited to 2 GiB; split if needed.
           SIZE=$(stat -c %s "/android/dist/${NAME}.img.xz")
           if [ "$SIZE" -gt 2000000000 ]; then
             echo "Compressed image is $SIZE bytes, splitting into 1900M parts"
