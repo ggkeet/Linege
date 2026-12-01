@@ -77,7 +77,16 @@ jobs:
           sudo systemctl disable systemd-oomd || true
           # Keep downloaded .deb files off the small root disk.
           sudo mkdir -p /android/apt/partial
-          sudo apt-get update
+          # Extra third-party apt sources on the runner image (Microsoft, Chrome, PPAs...)
+          # are the usual cause of "index files failed to download" and are not needed.
+          sudo rm -f /etc/apt/sources.list.d/*
+          for i in 1 2 3; do
+            if sudo apt-get -o Acquire::Retries=3 update; then
+              break
+            fi
+            echo "apt-get update failed (attempt $i), retrying in 20s"
+            sleep 20
+          done
           sudo apt-get -o Dir::Cache::archives=/android/apt install -y --no-install-recommends ccache bc bison build-essential curl flex g++-multilib gcc-multilib git git-lfs gnupg gperf imagemagick lib32ncurses-dev lib32readline-dev lib32z1-dev libdw-dev libelf-dev liblz4-tool libncurses6 libncurses-dev libsdl1.2-dev libssl-dev libxml2 libxml2-utils lzop pngcrush rsync schedtool squashfs-tools xsltproc zip zlib1g-dev python3 python-is-python3 xz-utils ca-certificates
           sudo apt-get clean && sudo rm -rf /var/lib/apt/lists/* /android/apt
           git clone --depth=1 "$GH/GerritCodeReview/git-repo.git" /tmp/git-repo
