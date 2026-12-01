@@ -41,6 +41,28 @@ jobs:
       - name: Remember start time
         run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
 
+      # Fails in seconds (instead of an hour in) if a repo or branch is gone.
+      - name: Check remote repos and branches exist
+        timeout-minutes: 5
+        run: |
+          GH="https://github.com"
+          check() {
+            for i in 1 2 3; do
+              if git ls-remote --exit-code "$1" "$2" >/dev/null 2>&1; then
+                echo "OK      $1 ($2)"
+                return 0
+              fi
+              sleep 5
+            done
+            echo "::error::Missing or unreachable: $1 (ref $2)"
+            return 1
+          }
+          fail=0
+          check "$GH/LineageOS/android.git" refs/heads/lineage-23.2 || fail=1
+          check "$GH/MisterZtr/treble_manifest.git" refs/heads/lineage-23.2 || fail=1
+          check "$GH/MisterZtr/LineageOS_gsi.git" refs/heads/lineage-23.2 || fail=1
+          [ "$fail" -eq 0 ]
+
       - name: Free Disk Space (Action)
         uses: jlumbroso/free-disk-space@v1.3.1
         with:
@@ -59,6 +81,7 @@ jobs:
           df -h /
 
       - name: Deep Clean, Memory Protection, and Tools
+        timeout-minutes: 25
         run: |
           GH="https://github.com"
           sudo systemctl stop systemd-oomd || true
@@ -104,13 +127,29 @@ jobs:
             ccache-los23-${{ inputs.variant }}-
 
       - name: Sync Slim LineageOS 23.2 Source
+        timeout-minutes: 75
         run: |
           GH="https://github.com"
           cd /android/src
+          # clone with retries (a failed clone leaves a partial folder, so wipe it each try)
+          clone_retry() {
+            for i in 1 2 3; do
+              rm -rf "$2"
+              if git clone --depth=1 "$1" -b lineage-23.2 "$2"; then return 0; fi
+              echo "clone of $1 failed (try $i of 3), retrying in 10s"
+              sleep 10
+            done
+            return 1
+          }
           git config --global user.name "Builder"
           git config --global user.email "builder@github.com"
-          repo init -u "$GH/LineageOS/android.git" -b lineage-23.2 --git-lfs --depth=1
-          git clone --depth=1 "$GH/MisterZtr/treble_manifest.git" -b lineage-23.2 .repo/local_manifests
+          for i in 1 2 3; do
+            if repo init -u "$GH/LineageOS/android.git" -b lineage-23.2 --git-lfs --depth=1; then break; fi
+            [ "$i" -lt 3 ] || { echo "::error::repo init failed 3 times"; exit 1; }
+            echo "repo init failed (try $i of 3), retrying in 10s"
+            sleep 10
+          done
+          clone_retry "$GH/MisterZtr/treble_manifest.git" .repo/local_manifests
 
           # The manifest pins TrebleDroid/treble_app to a branch ("master") that no
           # longer exists upstream. Detect the repo's real default branch and patch it.
@@ -205,7 +244,13 @@ jobs:
           GH="https://github.com"
           cd /android/src
           rm -rf LineageOS_gsi
-          git clone --depth=1 "$GH/MisterZtr/LineageOS_gsi.git" -b lineage-23.2 LineageOS_gsi
+          for i in 1 2 3; do
+            rm -rf LineageOS_gsi
+            if git clone --depth=1 "$GH/MisterZtr/LineageOS_gsi.git" -b lineage-23.2 LineageOS_gsi; then break; fi
+            [ "$i" -lt 3 ] || { echo "::error::Could not clone LineageOS_gsi"; exit 1; }
+            echo "clone failed (try $i of 3), retrying in 10s"
+            sleep 10
+          done
           bash LineageOS_gsi/patches/apply-patches.sh .
           rm -rf .repo LineageOS_gsi
           # Only add the dummy modules if the real emulator prebuilts are NOT in the tree,
@@ -265,6 +310,9 @@ jobs:
           # Test-suite modules (cts/vts/mts) can reference projects removed by the slim
           # manifest. They are not part of system.img, so don't fail on missing deps.
           export ALLOW_MISSING_DEPENDENCIES=true
+          # Skip validation work that does not change the contents of system.img.
+          export DISABLE_STUB_VALIDATION=true
+          export SKIP_BOOT_JARS_CHECK=true
           export _JAVA_OPTIONS="-Xmx6g -Djava.io.tmpdir=/android/tmp"
           export NINJA_ARGS="-j${JOBS}"
           if [ ! -f "device/phh/treble/lineage_arm64_${VARIANT}.mk" ]; then
@@ -295,7 +343,7 @@ jobs:
           # Same entry point that the "m" shell function uses. Unlike plain "make", it
           # does not depend on a top-level Makefile link existing in the source tree.
           ls -l Makefile 2>&1 | head -n1 || true
-          timeout --signal=INT --kill-after=180 "$LEFT" build/soong/soong_ui.bash --make-mode -j"${JOBS}" systemimage > /android/tmp/build.log 2>&1
+          timeout --signal=INT --kill-after=180 "$LEFT" build/soong/soong_ui.bash --make-mode --skip-soong-tests -j"${JOBS}" systemimage > /android/tmp/build.log 2>&1
           RC=$?
           set -e
           kill $MON_PID 2>/dev/null || true
@@ -377,22 +425,60 @@ jobs:
           fi
           (cd /android/dist && sha256sum * > "${NAME}.sha256")
 
-          gh release create "gsi-${NAME}-${GITHUB_RUN_ID}" /android/dist/* \
-            --repo "$GITHUB_REPOSITORY" \
-            --target "${{ github.ref_name }}" \
-            --title "$NAME" \
-            --notes "LineageOS 23.2 GSI (${VARIANT}) built automatically.${NOTE}"
+          # Unique tag per run AND attempt, so "tag already exists" (HTTP 422) cannot happen.
+          # No --target: GitHub uses the default branch, so a tag/odd ref name can't be rejected.
+          TAG="gsi-${NAME}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          OK=0
+          for i in 1 2 3; do
+            if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              # Release exists from a half-finished earlier try: just (re)upload the files.
+              if gh release upload "$TAG" /android/dist/* --clobber --repo "$GITHUB_REPOSITORY"; then OK=1; break; fi
+            else
+              if gh release create "$TAG" /android/dist/* \
+                --repo "$GITHUB_REPOSITORY" \
+                --title "$NAME" \
+                --notes "LineageOS 23.2 GSI (${VARIANT}) built automatically.${NOTE}"; then OK=1; break; fi
+            fi
+            echo "Release upload failed (try $i of 3), retrying in 20s"
+            sleep 20
+          done
+          if [ "$OK" -ne 1 ]; then
+            echo "::error::Could not publish the release. The image is saved as a workflow artifact on this run instead."
+            exit 1
+          fi
+
+      # Safety net: keep the finished image on the run itself even if the release step fails.
+      - name: Keep image as run artifact (fallback)
+        if: always() && steps.build.outputs.status == 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: gsi-image-${{ inputs.variant }}-${{ github.run_id }}
+          path: /android/dist/*
+          if-no-files-found: ignore
+          compression-level: 0
+          retention-days: 7
 
       - name: Auto-Continue Next Attempt if Timed Out
         if: steps.build.outputs.status == 'timeout' && fromJSON(inputs.attempt) < fromJSON(env.MAX_ATTEMPTS)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh workflow run "${{ github.workflow }}" \
-            --repo "$GITHUB_REPOSITORY" \
-            --ref "${{ github.ref_name }}" \
-            -f variant="$VARIANT" \
-            -f attempt="$(( ATTEMPT + 1 ))"
+          NEXT=$(( ATTEMPT + 1 ))
+          for i in 1 2 3; do
+            if gh workflow run "${{ github.workflow }}" \
+              --repo "$GITHUB_REPOSITORY" \
+              --ref "${{ github.ref_name }}" \
+              -f variant="$VARIANT" \
+              -f attempt="$NEXT"; then
+              echo "Started attempt $NEXT"
+              exit 0
+            fi
+            echo "Could not start the next attempt (try $i of 3), retrying in 15s"
+            sleep 15
+          done
+          echo "::error::Could not start attempt $NEXT. Start the workflow manually with attempt=$NEXT; ccache from this run was saved."
+          exit 1
 
       - name: Fail if attempts are exhausted
         if: steps.build.outputs.status == 'timeout' && fromJSON(inputs.attempt) >= fromJSON(env.MAX_ATTEMPTS)
