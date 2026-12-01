@@ -52,12 +52,29 @@ jobs:
           docker-images: true
           swap-storage: true
 
+      # Remove the remaining big preinstalled software BEFORE the space merge below;
+      # anything freed afterwards lands outside the merged build volume and is wasted.
+      - name: Remove more preinstalled software
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/share/swift /usr/local/.ghcup /usr/local/share/powershell /usr/local/share/chromium /usr/local/share/boost /usr/local/lib/node_modules /usr/local/julia* /usr/share/az* /usr/local/aws* /usr/local/google-cloud-sdk /var/lib/docker/* /var/lib/snapd/* /usr/share/doc /usr/share/man /usr/share/icons /var/log/*.gz /var/log/journal/*
+          df -h /
+
+      # Merges the free space on / and /mnt into one big volume mounted at /android
+      # (plus a 4 GB swap partition), pinned to a known commit.
+      - name: Maximize build space
+        uses: easimon/maximize-build-space@fc881a613ad2a34aca9c9624518214ebc21dfc0c
+        with:
+          root-reserve-mb: 4096
+          temp-reserve-mb: 100
+          swap-size-mb: 4096
+          build-mount-path: /android
+          build-mount-path-ownership: runner:runner
+
       - name: Deep Clean, Memory Protection, and Tools
         run: |
           GH="https://github.com"
           sudo systemctl stop systemd-oomd || true
           sudo systemctl disable systemd-oomd || true
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/share/swift /usr/local/.ghcup /usr/local/share/powershell /usr/local/share/chromium /usr/local/share/boost /usr/local/lib/node_modules /usr/local/julia* /usr/share/az* /usr/local/aws* /usr/local/google-cloud-sdk /var/lib/docker/* /var/lib/snapd/* /usr/share/doc /usr/share/man /usr/share/icons /var/log/*.gz /var/log/journal/*
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ccache bc bison build-essential curl flex g++-multilib gcc-multilib git git-lfs gnupg gperf imagemagick lib32ncurses-dev lib32readline-dev lib32z1-dev libdw-dev libelf-dev liblz4-tool libncurses6 libncurses-dev libsdl1.2-dev libssl-dev libxml2 libxml2-utils lzop pngcrush rsync schedtool squashfs-tools xsltproc zip zlib1g-dev python3 python-is-python3 xz-utils ca-certificates
           sudo apt-get clean && sudo rm -rf /var/lib/apt/lists/*
@@ -76,7 +93,8 @@ jobs:
           for pid in $(pgrep -f "Runner\."); do sudo sh -c "echo -1000 > /proc/$pid/oom_score_adj" || true; done
           echo "TMPDIR=/android/tmp" >> "$GITHUB_ENV"
           echo "XDG_CACHE_HOME=/android/home_data/.cache" >> "$GITHUB_ENV"
-          df -h / /mnt
+          df -h /android
+          free -h
 
       - name: Restore Compiler Cache
         uses: actions/cache/restore@v4
@@ -178,9 +196,9 @@ jobs:
             echo "::error::repo sync failed. Search the log above for lines starting with 'error:' or 'fatal:' to find the failing project."
             exit 1
           fi
-          df -h /
+          df -h /android
 
-      - name: Apply Patches, Strip Git, and Create Swap
+      - name: Apply Patches and Strip Git
         run: |
           GH="https://github.com"
           cd /android/src
@@ -194,22 +212,16 @@ jobs:
           find . -name ".git" -prune -exec rm -rf {} + 2>/dev/null || true
           echo "Remaining .git entries: $(find . -name .git 2>/dev/null | wc -l)"
 
-          # Swap goes on the temporary /mnt disk so it does not eat into the
-          # root disk that holds the source tree, out/ and ccache.
-          SWAP=/mnt/swapfile
-          sudo fallocate -l 10G "$SWAP"
-          sudo chmod 600 "$SWAP"
-          sudo mkswap "$SWAP"
-          sudo swapon "$SWAP"
+          # Swap is created by the "Maximize build space" step.
           sudo sysctl -w vm.swappiness=80
-          df -h / /mnt
+          df -h /android
           free -h
 
       - name: Preflight checks
         run: |
           cd /android/src
-          FREE_GB=$(df --output=avail -BG / | tail -n1 | tr -dc '0-9')
-          echo "Free space on /: ${FREE_GB}G (checked after source sync, so the tree is already on disk)"
+          FREE_GB=$(df --output=avail -BG /android | tail -n1 | tr -dc '0-9')
+          echo "Free space on /android: ${FREE_GB}G (checked after source sync, so the tree is already on disk)"
           du -sh /android/src /android/ccache 2>/dev/null || true
           if [ "$FREE_GB" -lt 20 ]; then
             echo "::error::Only ${FREE_GB}G free before compiling; out/ needs roughly 20G or more."
@@ -231,7 +243,7 @@ jobs:
           export CCACHE_EXEC=/usr/bin/ccache
           export CCACHE_DIR=/android/ccache
           export CCACHE_COMPRESS=1
-          ccache -M 9G
+          ccache -M 6G
           export WITH_DEXPREOPT=false
           export SKIP_ABI_CHECKS=true
           export SOONG_GEN_COMPDB=false
@@ -258,7 +270,7 @@ jobs:
           fi
 
           : > /android/tmp/build.log
-          (while true; do sleep 180; echo "=== $(date +%H:%M:%S) | RAM/Swap: $(free -h | awk '/Mem:/{print $3"/"$2}') $(free -h | awk '/Swap:/{print $3"/"$2}') | Disk: $(df -h / | awk 'NR==2{print $4}') | $(grep -E '^\[ *[0-9]+%' /android/tmp/build.log | tail -n 1) ==="; done) &
+          (while true; do sleep 180; echo "=== $(date +%H:%M:%S) | RAM/Swap: $(free -h | awk '/Mem:/{print $3"/"$2}') $(free -h | awk '/Swap:/{print $3"/"$2}') | Disk: $(df -h /android | awk 'NR==2{print $4}') | $(grep -E '^\[ *[0-9]+%' /android/tmp/build.log | tail -n 1) ==="; done) &
           MON_PID=$!
 
           set +e
