@@ -151,8 +151,11 @@ jobs:
           tree = ET.parse(".repo/manifests/default.xml")
 
           # Substring matches (host/OS-specific stuff a Linux arm64 GSI never needs)
-          # Conservative list: host-OS prebuilts only. Add more once a build works.
-          substrings = ["darwin", "windows", "prebuilts/gcc/linux-x86/mips"]
+          # The trusty dummy-module patch below assumes the emulator prebuilts are removed.
+          substrings = [
+              "darwin", "windows", "emulator", "external/deqp",
+              "prebuilts/gcc/linux-x86/x86", "prebuilts/gcc/linux-x86/mips",
+          ]
           # Anchored matches, so the arm64 / x86_64 webview prebuilts are kept
           anchored = [
               re.compile(r"chromium-webview[/_]prebuilt[/_]arm$"),
@@ -205,9 +208,16 @@ jobs:
           git clone --depth=1 "$GH/MisterZtr/LineageOS_gsi.git" -b lineage-23.2 LineageOS_gsi
           bash LineageOS_gsi/patches/apply-patches.sh .
           rm -rf .repo LineageOS_gsi
+          # Only add the dummy modules if the real emulator prebuilts are NOT in the tree,
+          # otherwise Soong fails with "module ... already defined".
+          if [ ! -f prebuilts/android-emulator/trusty-x86_64/Android.bp ]; then
+          echo "Adding dummy trusty qemu modules"
           touch trusty/vendor/google/aosp/scripts/dummy_qemu
           printf '\nfilegroup {\n    name: "trusty_qemu_shared_files",\n    srcs: [],\n}\n' >> device/generic/trusty/Android.bp
           printf '\ncc_prebuilt_binary {\n    name: "trusty_qemu_system_aarch64",\n    srcs: ["dummy_qemu"],\n    host_supported: true,\n    device_supported: false,\n}\n' >> trusty/vendor/google/aosp/scripts/Android.bp
+          else
+          echo "Real emulator prebuilts present, skipping dummy trusty qemu modules"
+          fi
           find . -name ".git" -prune -exec rm -rf {} + 2>/dev/null || true
           echo "Remaining .git entries: $(find . -name .git 2>/dev/null | wc -l)"
 
