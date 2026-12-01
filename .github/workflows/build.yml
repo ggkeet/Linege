@@ -291,7 +291,10 @@ jobs:
           elif [ "$RC" -eq 124 ] || [ "$RC" -eq 137 ] || [ "$RC" -eq 130 ]; then
             echo "status=timeout" >> "$GITHUB_OUTPUT"
           else
-            tail -n 100 /android/tmp/build.log
+            echo "=== First errors in the build log ==="
+            grep -n -m5 -B2 -A12 -E 'FAILED:|error:|Error:|panic|No space left' /android/tmp/build.log | head -n 120 || true
+            echo "=== Last 60 lines ==="
+            tail -n 60 /android/tmp/build.log
             echo "status=error" >> "$GITHUB_OUTPUT"
             exit 1
           fi
