@@ -229,7 +229,7 @@ jobs:
           elif [ "$FREE_GB" -lt 35 ]; then
             echo "::warning::Only ${FREE_GB}G free. The build may run out of disk late in the compile."
           fi
-          for f in build/envsetup.sh device/phh/treble/generate.sh device/generic/trusty/Android.bp; do
+          for f in build/envsetup.sh build/soong/soong_ui.bash device/phh/treble/generate.sh device/generic/trusty/Android.bp; do
             [ -f "$f" ] || { echo "::error::Missing expected file: $f"; exit 1; }
           done
           echo "Cores: $(nproc), RAM: $(free -g | awk '/Mem:/{print $2}')G"
@@ -274,7 +274,10 @@ jobs:
           MON_PID=$!
 
           set +e
-          timeout --signal=INT --kill-after=180 "$LEFT" make systemimage -j"${JOBS}" > /android/tmp/build.log 2>&1
+          # Same entry point that the "m" shell function uses. Unlike plain "make", it
+          # does not depend on a top-level Makefile link existing in the source tree.
+          ls -l Makefile 2>&1 | head -n1 || true
+          timeout --signal=INT --kill-after=180 "$LEFT" build/soong/soong_ui.bash --make-mode -j"${JOBS}" systemimage > /android/tmp/build.log 2>&1
           RC=$?
           set -e
           kill $MON_PID 2>/dev/null || true
